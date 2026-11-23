@@ -401,25 +401,25 @@ struct SampleGateWidget : ModuleWidget {
 		module_ = module;
 		setModule(module);
 		setPanel(APP->window->loadSvg(asset::plugin(pluginInstance, "res/SampleGate.svg")));
-		box.size = Vec(270.f, 120.f);
+		box.size = Vec(270.f, 380.f);
 
-		// 18HP layout, like Balatube size.
-		// Row 1: 4 inputs and 2 outputs, spread across the width.
-		addInput(createInputCentered<PJ301MPort>(Vec(30, 10), module, SampleGate::AUDIO_L_INPUT));
-		addInput(createInputCentered<PJ301MPort>(Vec(80, 10), module, SampleGate::AUDIO_R_INPUT));
-		addInput(createInputCentered<PJ301MPort>(Vec(130, 10), module, SampleGate::CLOCK_INPUT));
-		addInput(createInputCentered<PJ301MPort>(Vec(180, 10), module, SampleGate::RESET_INPUT));
-		addOutput(createOutputCentered<PJ301MPort>(Vec(230, 10), module, SampleGate::AUDIO_OUT_L));
-		addOutput(createOutputCentered<PJ301MPort>(Vec(260, 10), module, SampleGate::AUDIO_OUT_R));
+		// BY-like 18HP layout: tall panel, rows well separated.
+		// Row 1 (y=20): 4 inputs and 2 outputs.
+		addInput(createInputCentered<PJ301MPort>(Vec(30, 20), module, SampleGate::AUDIO_L_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(60, 20), module, SampleGate::AUDIO_R_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(90, 20), module, SampleGate::CLOCK_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(120, 20), module, SampleGate::RESET_INPUT));
+		addOutput(createOutputCentered<PJ301MPort>(Vec(150, 20), module, SampleGate::AUDIO_OUT_L));
+		addOutput(createOutputCentered<PJ301MPort>(Vec(180, 20), module, SampleGate::AUDIO_OUT_R));
 
-		// Row 2: other inputs, centered on left half.
-		addInput(createInputCentered<PJ301MPort>(Vec(30, 30), module, SampleGate::V_OCT_INPUT));
-		addInput(createInputCentered<PJ301MPort>(Vec(80, 30), module, SampleGate::GATE_TRIG_INPUT));
+		// Row 2 (y=50): other inputs.
+		addInput(createInputCentered<PJ301MPort>(Vec(30, 50), module, SampleGate::V_OCT_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(60, 50), module, SampleGate::GATE_TRIG_INPUT));
 
-		// Controls below display (row y=92).
-		addParam(createParamCentered<RoundBlackKnob>(Vec(40, 92), module, SampleGate::LENGTH_PARAM));
-		addParam(createParamCentered<RoundBlackKnob>(Vec(90, 92), module, SampleGate::LOOP_PARAM));
-		addParam(createParamCentered<RoundBlackKnob>(Vec(140, 92), module, SampleGate::FREEZE_PARAM));
+		// Controls below display (row y=300, bottom BY-like area).
+		addParam(createParamCentered<RoundBlackKnob>(Vec(40, 300), module, SampleGate::LENGTH_PARAM));
+		addParam(createParamCentered<RoundBlackKnob>(Vec(90, 300), module, SampleGate::LOOP_PARAM));
+		addParam(createParamCentered<RoundBlackKnob>(Vec(140, 300), module, SampleGate::FREEZE_PARAM));
 	}
 
 	void draw(const DrawArgs& args) override {
@@ -435,27 +435,28 @@ struct SampleGateWidget : ModuleWidget {
 			nvgText(vg, x, y, text, NULL);
 		};
 
-		// Title with underline.
-		drawText(135, 6, "SampleGate", nvgRGB(0xe8, 0xb3, 0x4a), 10.f);
+		// Title with underline, BY-like top area.
+		drawText(135, 10, "SampleGate", nvgRGB(0xe8, 0xb3, 0x4a), 10.f);
 		nvgBeginPath(vg);
-		nvgRect(vg, 110, 10, 50, 2);
+		nvgRect(vg, 110, 14, 50, 2);
 		nvgFillColor(vg, nvgRGB(0xe8, 0xb3, 0x4a));
 		nvgFill(vg);
 
-		// Port labels row 1.
-		drawText(30, 22, "Audio L In", nvgRGB(0xdf, 0xdf, 0xe9));
-		drawText(80, 22, "Audio R In", nvgRGB(0xdf, 0xdf, 0xe9));
-		drawText(130, 22, "Clock", nvgRGB(0xdf, 0xdf, 0xe9));
-		drawText(180, 22, "Reset", nvgRGB(0xdf, 0xdf, 0xe9));
-		drawText(230, 22, "Audio L Out", nvgRGB(0xdf, 0xdf, 0xe9));
-		drawText(260, 22, "Audio R Out", nvgRGB(0xdf, 0xdf, 0xe9));
-		// Port labels row 2.
-		drawText(30, 42, "V/Oct", nvgRGB(0xdf, 0xdf, 0xe9));
-		drawText(80, 42, "Gate/Trig", nvgRGB(0xdf, 0xdf, 0xe9));
+		// Port labels row 1 (y=32).
+		drawText(30, 32, "Audio L In", nvgRGB(0xdf, 0xdf, 0xe9));
+		drawText(60, 32, "Audio R In", nvgRGB(0xdf, 0xdf, 0xe9));
+		drawText(90, 32, "Clock", nvgRGB(0xdf, 0xdf, 0xe9));
+		drawText(120, 32, "Reset", nvgRGB(0xdf, 0xdf, 0xe9));
+		drawText(150, 32, "Audio L Out", nvgRGB(0xdf, 0xdf, 0xe9));
+		drawText(180, 32, "Audio R Out", nvgRGB(0xdf, 0xdf, 0xe9));
 
-		// Display panel below ports.
+		// Port labels row 2 (y=60).
+		drawText(30, 60, "V/Oct", nvgRGB(0xdf, 0xdf, 0xe9));
+		drawText(60, 60, "Gate/Trig", nvgRGB(0xdf, 0xdf, 0xe9));
+
+		// Display panel, wide and tall, well separated.
 		nvgBeginPath(vg);
-		nvgRect(vg, 10, 45, 250, 40);
+		nvgRect(vg, 10, 90, 250, 170);
 		nvgFillColor(vg, nvgRGBA(0x0f, 0x11, 0x18, 0xff));
 		nvgFill(vg);
 		nvgStrokeColor(vg, nvgRGB(0x3a, 0x3a, 0x4a));
@@ -464,16 +465,16 @@ struct SampleGateWidget : ModuleWidget {
 
 		SampleGate* m = module_;
 		if (!m || m->samples_.empty()) {
-			drawText(135, 45 + 20.f, "No sample loaded", nvgRGB(0x9a, 0x9a, 0xa8));
+			drawText(135, 110, "No sample loaded", nvgRGB(0x9a, 0x9a, 0xa8));
 			return;
 		}
 
-		drawText(135, 45 + 15.f, m->sampleName_.c_str(), nvgRGB(0xdf, 0xdf, 0xe9), 7.f);
+		drawText(135, 105, m->sampleName_.c_str(), nvgRGB(0xdf, 0xdf, 0xe9), 7.f);
 
 		int frames = m->sampleFrames_ > 0.f ? (int)m->sampleFrames_ : (int)(m->samples_.size() / 2);
 		float margin = 8.f;
 		float width = 250 - margin * 2.f;
-		float height = 40 - margin * 2.f;
+		float height = 170 - margin * 2.f;
 		nvgBeginPath(vg);
 		for (int i = 0; i < (int)width; i++) {
 			int idx = frames > 0 ? (int)((float)i / width * frames) : 0;
@@ -481,7 +482,7 @@ struct SampleGateWidget : ModuleWidget {
 			float v = 0.5f * (m->samples_[idx * 2] + m->samples_[idx * 2 + 1]);
 			if (v > 1.f) v = 1.f;
 			if (v < -1.f) v = -1.f;
-			float y = 45 + margin + height / 2.f - v * height / 2.2f;
+			float y = 90 + margin + height / 2.f - v * height / 2.2f;
 			if (i == 0) nvgMoveTo(vg, 10 + margin, y);
 			else nvgLineTo(vg, 10 + margin + i, y);
 		}
@@ -492,8 +493,8 @@ struct SampleGateWidget : ModuleWidget {
 			int frames2 = frames > 0 ? frames : 1;
 			float posPx = 10 + margin + (float)std::min(frames - 1, (int)m->pos_) / (float)frames2 * width;
 			nvgBeginPath(vg);
-			nvgMoveTo(vg, posPx, 45 + margin);
-			nvgLineTo(vg, posPx, 45 + margin + height);
+			nvgMoveTo(vg, posPx, 90 + margin);
+			nvgLineTo(vg, posPx, 90 + margin + height);
 			nvgStrokeColor(vg, nvgRGB(0xff, 0xd1, 0x66));
 			nvgStrokeWidth(vg, 1.f);
 			nvgStroke(vg);
