@@ -16,9 +16,7 @@
 // - Gate Out: playback state.
 // - V/Oct Out: pitch estimated from input audio or sample.
 // - Params: Length, Loop, Freeze (saved).
-//
-// Later: external sample library browsing, pitch shift/time stretch,
-// mode selectors (Harmonic/Melodic/Rhythmic), probability/quantization.
+// - UI: bigger panel, labels for inputs/outputs, waveform display.
 
 struct SampleGate : Module {
 	enum ParamIds {
@@ -33,6 +31,7 @@ struct SampleGate : Module {
 		GATE_TRIG_INPUT,
 		V_OCT_INPUT,
 		CLOCK_INPUT,
+		RESET_INPUT,
 		NUM_INPUTS
 	};
 	enum OutputIds {
@@ -54,6 +53,26 @@ struct SampleGate : Module {
 	bool playing_ = false;
 	float gateEnv_ = 0.f;
 	float pitchVoct_ = 0.f;
+	std::vector<float> pitchHistory_;
+
+	void pushPitch(float voct) {
+		if (pitchHistory_.size() >= 32)
+			pitchHistory_.erase(pitchHistory_.begin());
+		pitchHistory_.push_back(voct);
+	}
+	float pitchEst() {
+		if (pitchHistory_.empty()) return 0.f;
+		float sum = 0.f;
+		for (float v : pitchHistory_) sum += v;
+		return sum / pitchHistory_.size();
+	}
+	void updatePitchEstimate(const float* mix, int len, float sampleRate) {
+		float v = estimatePitch(mix, len, sampleRate);
+		if (v != 0.f || pitchHistory_.empty())
+			pushPitch(v);
+		else
+			pushPitch(pitchEst());
+	}
 
 	dsp::SchmittTrigger trig_;
 	dsp::SchmittTrigger clockTrig_;
@@ -160,8 +179,8 @@ struct SampleGate : Module {
 		gateEnv_ = 0.f;
 	}
 
-	// Simple monophonic pitch estimator (zero-crossing autocorrelation).
-	// Good enough for MVP; harmonics will use FFT in later phases.
+	// Simple monophonic pitch estimator (autocorrelation). Good enough for MVP;
+	// harmonics will use FFT in later phases.
 	float estimatePitch(const float* mix, int len, float sampleRate) {
 		if (len < 64 || sampleRate <= 0)
 			return 0.f;
@@ -192,7 +211,6 @@ struct SampleGate : Module {
 	}
 
 	void process(const ProcessArgs& args) override {
-		// Triggers: GATE_TRIG, CLOCK, or loaded sample.
 		if (inputs[GATE_TRIG_INPUT].isConnected()) {
 			if (trig_.process(rescale(inputs[GATE_TRIG_INPUT].getVoltage(), 0.01f, 1.f, 0.f, 1.f)) && !playing_) {
 				playing_ = true;
@@ -202,6 +220,13 @@ struct SampleGate : Module {
 		}
 		if (inputs[CLOCK_INPUT].isConnected()) {
 			if (clockTrig_.process(rescale(inputs[CLOCK_INPUT].getVoltage(), 0.01f, 5.f, 0.f, 1.f)) && !playing_) {
+				playing_ = true;
+				pos_ = 0.0;
+				gateEnv_ = 1.f;
+			}
+		}
+		if (inputs[RESET_INPUT].isConnected()) {
+			if (trig_.process(rescale(inputs[RESET_INPUT].getVoltage(), 0.01f, 1.f, 0.f, 1.f)) && !playing_) {
 				playing_ = true;
 				pos_ = 0.0;
 				gateEnv_ = 1.f;
@@ -225,46 +250,33 @@ struct SampleGate : Module {
 				}
 			}
 		}
-
 		if (!playing_)
 			gateEnv_ = 0.f;
 
-		// V/Oct output: input pitch if connected, else estimate from sample/input audio.
 		if (inputs[V_OCT_INPUT].isConnected()) {
 			pitchVoct_ = inputs[V_OCT_INPUT].getVoltage();
-		} else if (!playing_ && !samples_.empty()) {
-			pitchVoct_ = 0.f;
+			pushPitch(pitchVoct_);
 		} else {
-			// Estimate from input audio if connected, else from sample playback.
-			std::vector<float> mixBuf;
-			const float* mixPtr = NULL;
-			int mixLen = 0;
+			float mixBuf[4096];
+			int n = 0;
 			if (inputs[AUDIO_L_INPUT].isConnected() || inputs[AUDIO_R_INPUT].isConnected()) {
-				mixBuf.reserve(4096);
-				for (int i = 0; i < 4096; i++) {
-					float l = inputs[AUDIO_L_INPUT].getVoltage(i);
-					float r = inputs[AUDIO_R_INPUT].getVoltage(i);
-					mixBuf.push_back(0.5f * (l + r));
+				while (n < 4096) {
+					float l = inputs[AUDIO_L_INPUT].getVoltage(n);
+					float r = inputs[AUDIO_R_INPUT].getVoltage(n);
+					mixBuf[n++] = 0.5f * (l + r);
 				}
-				mixPtr = mixBuf.data();
-				mixLen = (int)mixBuf.size();
 			} else if (playing_ && !samples_.empty()) {
 				int frames = sampleFrames_ > 0.f ? (int)sampleFrames_ : (int)(samples_.size() / 2);
 				int start = (int)pos_;
-				int n = std::min(frames - start, 4096);
-				mixBuf.reserve(n);
-				for (int i = 0; i < n; i++) {
-					int idx = start + i;
+				while (n < 4096 && start + n < frames) {
+					int idx = start + n;
 					if (idx >= 0 && idx < frames)
-						mixBuf.push_back(0.5f * (samples_[idx * 2] + samples_[idx * 2 + 1]));
+						mixBuf[n] = 0.5f * (samples_[idx * 2] + samples_[idx * 2 + 1]);
+					n++;
 				}
-				mixPtr = mixBuf.data();
-				mixLen = (int)mixBuf.size();
 			}
-			if (mixPtr)
-				pitchVoct_ = estimatePitch(mixPtr, mixLen, args.sampleRate);
-			else
-				pitchVoct_ = 0.f;
+			updatePitchEstimate(mixBuf, n, args.sampleRate);
+			pitchVoct_ = pitchEst();
 		}
 
 		outputs[AUDIO_OUT_L].setVoltage(outL);
@@ -303,29 +315,161 @@ struct SampleGate : Module {
 	}
 };
 
+// Direct-draw text label (same approach as BY).
+struct SampleGateTextLabel : Widget {
+	std::string text;
+	float fontSize;
+	NVGcolor color;
+	SampleGateTextLabel(std::string t, float fs, NVGcolor c) : text(t), fontSize(fs), color(c) {}
+	void draw(const DrawArgs& args) override {
+		if (!APP->window->uiFont) return;
+		nvgFontFaceId(args.vg, APP->window->uiFont->handle);
+		nvgFontSize(args.vg, fontSize);
+		nvgTextAlign(args.vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
+		nvgFillColor(args.vg, color);
+		nvgText(args.vg, 0, 0, text.c_str(), NULL);
+	}
+};
+
+// Waveform/playing-position display drawn from the loaded sample.
+struct SampleGateDisplay : Widget {
+	SampleGate* module_;
+	SampleGateDisplay(SampleGate* m) : module_(m) {
+		box.size = Vec(80.f, 35.f);
+	}
+	void draw(const DrawArgs& args) override {
+		NVGcontext* vg = args.vg;
+		nvgBeginPath(vg);
+		nvgRect(vg, 0, 0, box.size.x, box.size.y);
+		nvgFillColor(vg, nvgRGBA(0x0f, 0x11, 0x18, 0xff));
+		nvgFill(vg);
+		nvgStrokeColor(vg, nvgRGBA(0x3a, 0x3a, 0x4a, 0xff));
+		nvgStrokeWidth(vg, 1.f);
+		nvgStroke(vg);
+
+		SampleGate* m = module_;
+		if (!m || m->samples_.empty()) {
+			if (APP->window->uiFont) {
+				nvgFontFaceId(vg, APP->window->uiFont->handle);
+				nvgFontSize(vg, 9);
+				nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
+				nvgFillColor(vg, nvgRGB(0x9a, 0x9a, 0xa8));
+				nvgText(vg, box.size.x / 2, box.size.y / 2, "Load WAV", NULL);
+			}
+			return;
+		}
+
+		int frames = m->sampleFrames_ > 0.f ? (int)m->sampleFrames_ : (int)(m->samples_.size() / 2);
+		float margin = 8.f;
+		float width = box.size.x - margin * 2.f;
+		float height = box.size.y - margin * 2.f;
+		nvgBeginPath(vg);
+		for (int i = 0; i < (int)width; i++) {
+			int idx = frames > 0 ? (int)((float)i / width * frames) : 0;
+			idx = std::min(frames - 1, std::max(0, idx));
+			float v = 0.5f * (m->samples_[idx * 2] + m->samples_[idx * 2 + 1]);
+			if (v > 1.f) v = 1.f;
+			if (v < -1.f) v = -1.f;
+			float y = margin + height / 2.f - v * height / 2.2f;
+			if (i == 0) nvgMoveTo(vg, margin, y);
+			else nvgLineTo(vg, margin + i, y);
+		}
+		nvgStrokeColor(vg, nvgRGB(0x7a, 0xb2, 0xd8));
+		nvgStrokeWidth(vg, 1.2f);
+		nvgStroke(vg);
+
+		// Playing position line.
+		if (m->playing_) {
+			int frames2 = frames > 0 ? frames : 1;
+			float posPx = margin + (float)std::min(frames - 1, (int)m->pos_) / (float)frames2 * width;
+			nvgBeginPath(vg);
+			nvgMoveTo(vg, posPx, margin);
+			nvgLineTo(vg, posPx, margin + height);
+			nvgStrokeColor(vg, nvgRGB(0xff, 0xd1, 0x66));
+			nvgStrokeWidth(vg, 1.f);
+			nvgStroke(vg);
+		}
+	}
+};
+
 struct SampleGateWidget : ModuleWidget {
 	SampleGate* module_ = NULL;
 	SampleGateWidget(SampleGate* module) : ModuleWidget() {
 		module_ = module;
 		setModule(module);
 		setPanel(APP->window->loadSvg(asset::plugin(pluginInstance, "res/SampleGate.svg")));
+		box.size = Vec(120.f, 120.f);
 
-		addParam(createParamCentered<RoundBlackKnob>(mm2px(Vec(3.75f, 11.5f)), module, SampleGate::LENGTH_PARAM));
-		addParam(createParamCentered<RoundBlackKnob>(mm2px(Vec(3.75f, 21.5f)), module, SampleGate::LOOP_PARAM));
-		addParam(createParamCentered<RoundBlackKnob>(mm2px(Vec(3.75f, 31.5f)), module, SampleGate::FREEZE_PARAM));
+		// 8HP layout, opaque.
+		addParam(createParamCentered<RoundBlackKnob>(Vec(25, 100), module, SampleGate::LENGTH_PARAM));
+		addParam(createParamCentered<RoundBlackKnob>(Vec(40, 100), module, SampleGate::LOOP_PARAM));
+		addParam(createParamCentered<RoundBlackKnob>(Vec(55, 100), module, SampleGate::FREEZE_PARAM));
 
-		addInput(createInputCentered<PJ301MPort>(mm2px(Vec(20.5f, 11.5f)), module, SampleGate::AUDIO_L_INPUT));
-		addInput(createInputCentered<PJ301MPort>(mm2px(Vec(20.5f, 21.5f)), module, SampleGate::AUDIO_R_INPUT));
-		addInput(createInputCentered<PJ301MPort>(mm2px(Vec(20.5f, 31.5f)), module, SampleGate::GATE_TRIG_INPUT));
-		addInput(createInputCentered<PJ301MPort>(mm2px(Vec(20.5f, 41.5f)), module, SampleGate::V_OCT_INPUT));
-		addInput(createInputCentered<PJ301MPort>(mm2px(Vec(20.5f, 51.5f)), module, SampleGate::CLOCK_INPUT));
+		// Row 1: 4 inputs and 2 outputs.
+		addInput(createInputCentered<PJ301MPort>(Vec(25, 10), module, SampleGate::AUDIO_L_INPUT));
+		addOutput(createOutputCentered<PJ301MPort>(Vec(40, 10), module, SampleGate::AUDIO_OUT_L));
+		addInput(createInputCentered<PJ301MPort>(Vec(55, 10), module, SampleGate::AUDIO_R_INPUT));
+		addOutput(createOutputCentered<PJ301MPort>(Vec(70, 10), module, SampleGate::AUDIO_OUT_R));
 
-		addOutput(createOutputCentered<PJ301MPort>(mm2px(Vec(35.25f, 11.5f)), module, SampleGate::AUDIO_OUT_L));
-		addOutput(createOutputCentered<PJ301MPort>(mm2px(Vec(35.25f, 21.5f)), module, SampleGate::AUDIO_OUT_R));
-		addOutput(createOutputCentered<PJ301MPort>(mm2px(Vec(35.25f, 31.5f)), module, SampleGate::GATE_OUT));
-		addOutput(createOutputCentered<PJ301MPort>(mm2px(Vec(35.25f, 41.5f)), module, SampleGate::V_OCT_OUT));
+		// Row 2: other inputs.
+		addInput(createInputCentered<PJ301MPort>(Vec(25, 30), module, SampleGate::CLOCK_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(40, 30), module, SampleGate::GATE_TRIG_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(55, 30), module, SampleGate::V_OCT_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(70, 30), module, SampleGate::RESET_INPUT));
 
-		// Panel info text (shipped in res/SampleGate.svg).
+	}
+
+	void draw(const DrawArgs& args) override {
+		ModuleWidget::draw(args);
+		NVGcontext* vg = args.vg;
+		// Opaque display panel below ports.
+		nvgBeginPath(vg);
+		nvgRect(vg, 5, 45, 110, 35);
+		nvgFillColor(vg, nvgRGBA(0x0f, 0x11, 0x18, 0xff));
+		nvgFill(vg);
+		nvgStrokeColor(vg, nvgRGB(0x3a, 0x3a, 0x4a));
+		nvgStrokeWidth(vg, 1);
+		nvgStroke(vg);
+
+		SampleGate* m = module_;
+		if (!m || m->samples_.empty()) {
+			if (APP->window->uiFont) {
+				nvgFontFaceId(vg, APP->window->uiFont->handle);
+				nvgFontSize(vg, 9);
+				nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
+				nvgFillColor(vg, nvgRGB(0x9a, 0x9a, 0xa8));
+				nvgText(vg, 60, 45 + 17.5f, "Load WAV", NULL);
+			}
+			return;
+		}
+		int frames = m->sampleFrames_ > 0.f ? (int)m->sampleFrames_ : (int)(m->samples_.size() / 2);
+		float margin = 8.f;
+		float width = 110 - margin * 2.f;
+		float height = 35 - margin * 2.f;
+		nvgBeginPath(vg);
+		for (int i = 0; i < (int)width; i++) {
+			int idx = frames > 0 ? (int)((float)i / width * frames) : 0;
+			idx = std::min(frames - 1, std::max(0, idx));
+			float v = 0.5f * (m->samples_[idx * 2] + m->samples_[idx * 2 + 1]);
+			if (v > 1.f) v = 1.f;
+			if (v < -1.f) v = -1.f;
+			float y = 45 + margin + height / 2.f - v * height / 2.2f;
+			if (i == 0) nvgMoveTo(vg, 5 + margin, y);
+			else nvgLineTo(vg, 5 + margin + i, y);
+		}
+		nvgStrokeColor(vg, nvgRGB(0x7a, 0xb2, 0xd8));
+		nvgStrokeWidth(vg, 1.2f);
+		nvgStroke(vg);
+		if (m->playing_) {
+			int frames2 = frames > 0 ? frames : 1;
+			float posPx = 5 + margin + (float)std::min(frames - 1, (int)m->pos_) / (float)frames2 * width;
+			nvgBeginPath(vg);
+			nvgMoveTo(vg, posPx, 45 + margin);
+			nvgLineTo(vg, posPx, 45 + margin + height);
+			nvgStrokeColor(vg, nvgRGB(0xff, 0xd1, 0x66));
+			nvgStrokeWidth(vg, 1.f);
+			nvgStroke(vg);
+		}
 	}
 
 	void onPathDrop(const PathDropEvent& e) override {
@@ -347,6 +491,13 @@ struct SampleGateWidget : ModuleWidget {
 			[this]() { if (module_) module_->loadSampleDialog(); }));
 		menu->addChild(createMenuItem("Clear sample", m && !m->samples_.empty() ? "loaded" : "",
 			[this]() { if (module_) module_->clearSample(); }));
+	}
+
+	SampleGateTextLabel* addLabel(const std::string& text, math::Vec pos, float fontSize, NVGcolor color) {
+		SampleGateTextLabel* label = new SampleGateTextLabel(text, fontSize, color);
+		label->box.pos = pos;
+		addChild(label);
+		return label;
 	}
 };
 
