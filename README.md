@@ -13,6 +13,9 @@ Keyboard mapper: 46 assignable keys, momentary/toggle, fader/knob with height & 
 ### Membrane (`Membrane`)
 Morphing modal drum: MATERIAL slides from a double leather patch to a plastic patch. 4 voices with a per-channel rotor, stereo out, Exciter for the attack and Harmonics for saturation.
 
+### SampleGate (`SampleGate`)
+Sampler/player of WAV files: loads WAV, plays it, and outputs audio, gate, and V/Oct. MVP: WAV load, playback, audio/gate/V-Oct outputs, freeze, drag WAV onto the panel.
+
 ## Build
 
 ```bash

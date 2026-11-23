@@ -42,6 +42,16 @@
         "Polyphonic",
         "Organic"
       ]
+    },
+    {
+      "slug": "SampleGate",
+      "name": "SampleGate",
+      "description": "SampleGate: loads WAV files and plays them, converting audio to V/Oct and Gate. MVP: WAV load, playback, audio/gate/V-Oct outputs, freeze.",
+      "tags": [
+        "Sampler",
+        "Utility",
+        "Experimental"
+      ]
     }
   ]
 }

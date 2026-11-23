@@ -2023,4 +2023,5 @@ void init(Plugin* p) {
 	p->addModel(modelBalatube);
 	p->addModel(modelWizarKeyboard);
 	p->addModel(modelMembrane);
+	p->addModel(modelSampleGate);
 }
