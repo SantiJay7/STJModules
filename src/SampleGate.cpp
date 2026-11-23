@@ -42,6 +42,9 @@ struct SampleGate : Module {
 		V_OCT_OUT,
 		NUM_OUTPUTS
 	};
+	enum LightIds {
+		NUM_LIGHTS
+	};
 
 	// Interleaved stereo samples (L,R,L,R,...). Empty = no sample loaded.
 	std::vector<float> samples_;
@@ -54,6 +57,10 @@ struct SampleGate : Module {
 
 	dsp::SchmittTrigger trig_;
 	dsp::SchmittTrigger clockTrig_;
+
+	SampleGate() {
+		config(NUM_PARAMS, NUM_INPUTS, NUM_OUTPUTS, NUM_LIGHTS);
+	}
 
 	// Simple WAV parser helpers
 	static uint16_t readU16(const uint8_t* p) {
