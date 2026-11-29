@@ -1,44 +1,87 @@
 #include "plugin.hpp"
+#include "SampleGateStretch.hpp"
 #include <osdialog.h>
 #include <dsp/digital.hpp>
+#include <dsp/fft.hpp>
+#include <GLFW/glfw3.h>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <exception>
 #include <vector>
+#include <algorithm>
+#include <string>
+#include <mutex>
 
-// SampleGate: sampler recorder/player with audio->V/Oct + Gate output.
-//
-// MVP (fase 1+2):
-// - Load WAV files from disk/sample libraries (osdialog / drag-drop).
-// - Playback: trigger starts/loops/finishes sample.
-// - Audio Out L/R: sample playback.
-// - Gate Out: playback state.
-// - V/Oct Out: pitch estimated from input audio or sample.
-// - Params: Length, Loop, Freeze (saved).
-// - UI: bigger panel, labels for inputs/outputs, waveform display.
+// SampleGate 2.13.3: 18HP sampler/recorder with audio -> V/Oct + Gate.
+// UI from the user's 2026-11-24 sketch. Transport buttons are toggles with
+// lit rings; the Gate/CV converter modes are wired but still a work in progress.
+
+static constexpr float SG_MAX_RECORD_SECONDS = 30.f;
+// Analysis window for the pitch estimator. 4096 samples (~85 ms) keeps the
+// autocorrelation resolvable for low fundamentals (sustained bass) and small
+// pitch moves (semitone-scale changes) that a 1024-sample window could not.
+static constexpr int SG_PITCH_WINDOW = 4096;
+static constexpr int SG_PITCH_FFT = SG_PITCH_WINDOW * 2;
+static constexpr int SG_PITCH_UPDATE = 1024;
+// Median filter over the last estimates. Five is short enough to follow a
+// melody, long enough to reject a single octave error.
+static constexpr int SG_PITCH_HISTORY = 5;
+// Minimum pitch move (in octaves) accepted by the continuous Melody tracking.
+// ~0.6 semitone: fast waveform oscillation (FM, vibrato artifacts) is not read
+// as a note change, while real intervals pass through.
+static constexpr float SG_PITCH_DEADBAND = 0.05f;
+// YIN pitch detection: cumulative-mean-normalized difference threshold. Lower
+// is stricter (more confidence required); the fallback accepts a weaker
+// minimum before declaring the frame unpitched.
+static constexpr float SG_PITCH_YIN_THRESHOLD = 0.15f;
+static constexpr float SG_PITCH_YIN_FALLBACK = 0.30f;
+// A second, independent confidence check: the waveform at the chosen period
+// must actually correlate with itself. Rejects noise that happens to produce a
+// low YIN minimum.
+static constexpr float SG_PITCH_MIN_CORRELATION = 0.30f;
+static constexpr float SG_PITCH_MIN_HZ = 20.f;
+static constexpr float SG_PITCH_MAX_HZ = 3000.f;
+
+// Human-readable sync length. 4 beats = 1 bar in 4/4.
+static std::string sgSyncLengthName(int beats) {
+	if (beats == 1) return "1 BEAT";
+	if (beats == 2) return "2 BEATS";
+	int bars = beats / 4;
+	if (bars == 1) return "1 BAR";
+	return std::to_string(bars) + " BARS";
+}
 
 struct SampleGate : Module {
 	enum ParamIds {
-		LENGTH_PARAM,
+		START_PARAM,
+		END_PARAM,
+		REC_PARAM,
+		PLAY_PARAM,
 		LOOP_PARAM,
 		FREEZE_PARAM,
+		MODE_PARAM,
+		SH_PARAM,
+		PROB_PARAM,
 		NUM_PARAMS
 	};
 	enum InputIds {
 		AUDIO_L_INPUT,
 		AUDIO_R_INPUT,
-		GATE_TRIG_INPUT,
-		V_OCT_INPUT,
 		CLOCK_INPUT,
 		RESET_INPUT,
+		REC_TRIG_INPUT,
+		PLAY_TRIG_INPUT,
+		LOOP_TRIG_INPUT,
+		GATE_TRIG_INPUT,
+		V_OCT_INPUT,
 		NUM_INPUTS
 	};
 	enum OutputIds {
 		AUDIO_OUT_L,
 		AUDIO_OUT_R,
-		GATE_OUT,
 		V_OCT_OUT,
+		GATE_OUT,
 		NUM_OUTPUTS
 	};
 	enum LightIds {
@@ -46,43 +89,358 @@ struct SampleGate : Module {
 	};
 
 	// Interleaved stereo samples (L,R,L,R,...). Empty = no sample loaded.
+	// mutex_ protects samples_ and the display state shared with the UI thread.
+	std::recursive_mutex mutex_;
 	std::vector<float> samples_;
-	float sampleFrames_ = 0.f; // frames in loaded sample
+	float sampleFrames_ = 0.f;
+	float wavSampleRate_ = 48000.f;
 	std::string sampleName_;
+	std::string samplePath_;
 
 	double pos_ = 0.0;
 	bool playing_ = false;
-	float gateEnv_ = 0.f;
+	bool recording_ = false;
 	float pitchVoct_ = 0.f;
-	std::vector<float> pitchHistory_;
 
-	void pushPitch(float voct) {
-		if (pitchHistory_.size() >= 32)
-			pitchHistory_.erase(pitchHistory_.begin());
-		pitchHistory_.push_back(voct);
-	}
-	float pitchEst() {
-		if (pitchHistory_.empty()) return 0.f;
-		float sum = 0.f;
-		for (float v : pitchHistory_) sum += v;
-		return sum / pitchHistory_.size();
-	}
-	void updatePitchEstimate(const float* mix, int len, float sampleRate) {
-		float v = estimatePitch(mix, len, sampleRate);
-		if (v != 0.f || pitchHistory_.empty())
-			pushPitch(v);
-		else
-			pushPitch(pitchEst());
-	}
+	// Smoothed pitch history.
+	float pitchHist_[SG_PITCH_HISTORY] = {};
+	int pitchHistPos_ = 0;
+	int pitchHistCount_ = 0;
 
-	dsp::SchmittTrigger trig_;
-	dsp::SchmittTrigger clockTrig_;
+	// Ring buffer for the pitch estimator, updated at a much lower rate than
+	// the audio process loop.
+	float pitchRing_[SG_PITCH_WINDOW] = {};
+	int pitchRingPos_ = 0;
+	int pitchRingCount_ = 0;
+	int pitchUpdateCounter_ = 0;
+	float pitchTarget_ = 0.f;
+
+	// FFT scratch for the YIN detector. PFFFT requires 16-byte alignment.
+	alignas(16) float pitchFftIn_[SG_PITCH_FFT] = {};
+	alignas(16) float pitchFftSpec_[SG_PITCH_FFT * 2] = {};
+	alignas(16) float pitchFftAcf_[SG_PITCH_FFT] = {};
+	dsp::RealFFT pitchFft_{SG_PITCH_FFT};
+
+	// Polyphonic chord detection (Harmony). Up to 4 voices.
+	static constexpr int SG_MAX_CHORD_VOICES = 4;
+	int chordVoices_ = 4;
+	float chordVoct_[SG_MAX_CHORD_VOICES] = {};
+	int chordCount_ = 0;
+	float stableChordVoct_[SG_MAX_CHORD_VOICES] = {};
+	int stableChordCount_ = 0;
+
+	// Gate/CV converter state.
+	float convEnv_ = 0.f;
+	float fastEnv_ = 0.f;
+	float slowEnv_ = 0.f;
+	float grooveCooldown_ = 0.f;
+	float grooveGateTimer_ = 0.f;
+	float retrigGap_ = 0.f;
+	float harmonyLockout_ = 0.f;
+	float harmonyChordRefresh_ = 0.f;
+	int harmonyRefreshPending_ = 0;
+	bool gateOpen_ = false;
+	bool gateBlocked_ = false;
+	float gateHold_ = 0.f;
+	bool pitchTargetSet_ = false;
+	float varyCounter_ = 0.f;
+	uint32_t rngState_ = 0x9e3779b9u;
+
+	// Last Gate/CV mode seen by the audio thread; resets the converter
+	// state when the cyclic mode switch moves to another mode.
+	int lastMode_ = -1;
+
+	bool wasRec_ = false, wasPlay_ = false;
+	bool firstProcess_ = true;
+	dsp::SchmittTrigger recTrig_, playTrig_, loopTrig_, gateTrig_, clockTrig_, resetTrig_;
+
+	// Clock tempo detection and tempo sync.
+	// clockMode_: 0 = tempo sync (varispeed), 1 = retrigger, 2 = ignore.
+	int clockMode_ = 0;
+	int clockSyncBeats_ = 4; // 1, 2, 4, 8, 16, 32 or 64 beats.
+	int clockPpqn_ = 1;      // Pulses per quarter note coming from CLOCK.
+	float clockBpm_ = 0.f;
+	bool clockActive_ = false;
+	bool clockHaveEdge_ = false;
+	float clockPulse_ = 0.f;
+	double clockSinceEdge_ = 0.0;
+	double clockPeriods_[4] = {};
+	int clockPeriodPos_ = 0;
+	int clockPeriodCount_ = 0;
+	float syncRate_ = 1.f;
+
+	// Time-stretch playback. 0 = tape/varispeed, 1 = WSOLA, 2 = phase vocoder.
+	int stretchMode_ = 0;
+	SGStretcher stretcher_;
+	bool stretchNeedsReset_ = true;
+	bool freezeWasOn_ = false;
+	int stretchLastMode_ = -1;
+	int stretchLastS_ = -1;
+	int stretchLastE_ = -1;
+	bool stretchLastLoop_ = false;
+	float stretchLastR_ = 0.f;
+
+	// Gate/CV converter output gate length. 0 = envelope follow, >0 = fixed
+	// trigger/gate duration in seconds.
+	float gateDuration_ = 0.012f;
 
 	SampleGate() {
 		config(NUM_PARAMS, NUM_INPUTS, NUM_OUTPUTS, NUM_LIGHTS);
+		configParam(START_PARAM, 0.f, 1.f, 0.f, "Sample start", "%", 0.f, 100.f);
+		configParam(END_PARAM, 0.f, 1.f, 1.f, "Sample end", "%", 0.f, 100.f);
+		configSwitch(REC_PARAM, 0.f, 1.f, 0.f, "Record", {"Off", "On"});
+		configSwitch(PLAY_PARAM, 0.f, 1.f, 0.f, "Play", {"Off", "On"});
+		configSwitch(LOOP_PARAM, 0.f, 1.f, 0.f, "Loop", {"Off", "On"});
+		configSwitch(FREEZE_PARAM, 0.f, 1.f, 0.f, "Freeze", {"Off", "On"});
+		configSwitch(MODE_PARAM, 0.f, 2.f, 0.f, "Gate/CV mode", {"Melody", "Harmony", "Groove"});
+		configParam(SH_PARAM, 0.f, 1.f, 0.f, "Sample & hold");
+		configParam(PROB_PARAM, 0.f, 1.f, 1.f, "Gate probability", "%", 0.f, 100.f);
+
+		configInput(AUDIO_L_INPUT, "Audio left");
+		configInput(AUDIO_R_INPUT, "Audio right");
+		configInput(CLOCK_INPUT, "Clock");
+		configInput(RESET_INPUT, "Reset");
+		configInput(REC_TRIG_INPUT, "Record trigger");
+		configInput(PLAY_TRIG_INPUT, "Play trigger");
+		configInput(LOOP_TRIG_INPUT, "Loop trigger");
+		configInput(GATE_TRIG_INPUT, "Gate");
+		configInput(V_OCT_INPUT, "V/Oct");
+
+		configOutput(AUDIO_OUT_L, "Audio left");
+		configOutput(AUDIO_OUT_R, "Audio right");
+		configOutput(V_OCT_OUT, "V/Oct");
+		configOutput(GATE_OUT, "Gate");
 	}
 
-	// Simple WAV parser helpers
+	bool paramOn(int id) { return params[id].getValue() > 0.5f; }
+	void setParam(int id, float v) { params[id].setValue(v); }
+
+	void resetClockTracking() {
+		clockBpm_ = 0.f;
+		clockActive_ = false;
+		clockHaveEdge_ = false;
+		clockPulse_ = 0.f;
+		clockSinceEdge_ = 0.0;
+		clockPeriodPos_ = 0;
+		clockPeriodCount_ = 0;
+	}
+
+	double clockMedianPeriod() {
+		int count = clockPeriodCount_;
+		if (count <= 0)
+			return 0.0;
+		if (count > 4)
+			count = 4;
+		double a[4] = {clockPeriods_[0], clockPeriods_[1], clockPeriods_[2], clockPeriods_[3]};
+		// Fixed 4-element sorting network; unused slots go to the end.
+		if (count < 2) a[1] = 1e9;
+		if (count < 3) a[2] = 1e9;
+		if (count < 4) a[3] = 1e9;
+		if (a[0] > a[1]) std::swap(a[0], a[1]);
+		if (a[2] > a[3]) std::swap(a[2], a[3]);
+		if (a[0] > a[2]) std::swap(a[0], a[2]);
+		if (a[1] > a[3]) std::swap(a[1], a[3]);
+		if (a[1] > a[2]) std::swap(a[1], a[2]);
+		if (count == 1) return a[0];
+		if (count == 2) return 0.5 * (a[0] + a[1]);
+		if (count == 3) return a[1];
+		return 0.5 * (a[1] + a[2]);
+	}
+
+	bool clockSyncActive() {
+		return clockMode_ == 0 && inputs[CLOCK_INPUT].isConnected() && clockBpm_ > 0.f;
+	}
+
+	// Playback rate multiplier needed to fit the selected region into
+	// clockSyncBeats_ beats. >1 plays faster (higher pitch), <1 slower.
+	float clockSyncRatio() {
+		if (!clockSyncActive())
+			return 1.f;
+		int f = frames();
+		if (f <= 0)
+			return 1.f;
+		int s = startFrame();
+		int e = endFrameClamped();
+		double regionFrames = (double)(e - s);
+		if (regionFrames <= 0.0 || wavSampleRate_ <= 0.f)
+			return 1.f;
+		double natural = regionFrames / (double)wavSampleRate_;
+		double target = (60.0 / (double)clockBpm_) * (double)std::max(1, clockSyncBeats_);
+		if (target <= 0.0)
+			return 1.f;
+		return clampF((float)(natural / target), 0.125f, 8.f);
+	}
+
+	bool hasSample() {
+		std::lock_guard<std::recursive_mutex> lock(mutex_);
+		return !samples_.empty();
+	}
+
+	int frames() {
+		int n = (int)(samples_.size() / 2);
+		int f = sampleFrames_ > 0.f ? (int)sampleFrames_ : n;
+		if (f > n) f = n;
+		return f;
+	}
+	int startFrame() {
+		int f = frames();
+		if (f <= 0) return 0;
+		int i = (int)(params[START_PARAM].getValue() * (float)(f - 1));
+		if (i < 0) i = 0;
+		if (i >= f) i = f - 1;
+		return i;
+	}
+	int endFrame() {
+		int f = frames();
+		if (f <= 0) return 0;
+		int i = (int)(params[END_PARAM].getValue() * (float)f);
+		if (i < 1) i = 1;
+		if (i > f) i = f;
+		return i;
+	}
+	int endFrameClamped() {
+		int f = frames();
+		int s = startFrame();
+		int e = endFrame();
+		if (e <= s) e = std::min(f, s + 1);
+		return e;
+	}
+
+	static float clampF(float x, float lo, float hi) {
+		return x < lo ? lo : (x > hi ? hi : x);
+	}
+
+	void resetMarkers() {
+		setParam(START_PARAM, 0.f);
+		setParam(END_PARAM, 1.f);
+	}
+
+	void resetConverter() {
+		convEnv_ = fastEnv_ = slowEnv_ = 0.f;
+		grooveCooldown_ = 0.f;
+		grooveGateTimer_ = 0.f;
+		retrigGap_ = 0.f;
+		harmonyLockout_ = 0.f;
+		harmonyChordRefresh_ = 0.f;
+		harmonyRefreshPending_ = 0;
+		gateOpen_ = false;
+		gateBlocked_ = false;
+		gateHold_ = 0.f;
+		pitchTarget_ = 0.f;
+		pitchTargetSet_ = false;
+		varyCounter_ = 0.f;
+		chordCount_ = 0;
+		for (int i = 0; i < SG_MAX_CHORD_VOICES; i++)
+			chordVoct_[i] = 0.f;
+		stableChordCount_ = 0;
+		for (int i = 0; i < SG_MAX_CHORD_VOICES; i++)
+			stableChordVoct_[i] = 0.f;
+	}
+
+	float random01() {
+		rngState_ = rngState_ * 1664525u + 1013904223u;
+		return (float)(rngState_ >> 8) * (1.f / 16777216.f);
+	}
+
+	void pushPitch(float voct) {
+		pitchHist_[pitchHistPos_] = voct;
+		pitchHistPos_ = (pitchHistPos_ + 1) % SG_PITCH_HISTORY;
+		if (pitchHistCount_ < SG_PITCH_HISTORY) pitchHistCount_++;
+	}
+	float pitchEst() {
+		if (pitchHistCount_ <= 0) return 0.f;
+		float vals[SG_PITCH_HISTORY];
+		int count = std::min(pitchHistCount_, SG_PITCH_HISTORY);
+		for (int i = 0; i < count; i++)
+			vals[i] = pitchHist_[i];
+		// Small fixed-size insertion sort; also avoids optimizer warnings
+		// from std::sort's unguarded internals on a five-element array.
+		for (int i = 1; i < count; i++) {
+			float v = vals[i];
+			int j = i - 1;
+			while (j >= 0 && vals[j] > v) {
+				vals[j + 1] = vals[j];
+				j--;
+			}
+			vals[j + 1] = v;
+		}
+		if (count & 1)
+			return vals[count / 2];
+		return 0.5f * (vals[count / 2 - 1] + vals[count / 2]);
+	}
+	void resetPitchTracking() {
+		pitchHistPos_ = 0;
+		pitchHistCount_ = 0;
+		pitchRingPos_ = 0;
+		pitchRingCount_ = 0;
+		pitchUpdateCounter_ = 0;
+		pitchVoct_ = 0.f;
+	}
+
+	void startRecording(float sampleRate) {
+		std::lock_guard<std::recursive_mutex> lock(mutex_);
+		if (recording_) return;
+		samples_.clear();
+		size_t maxFrames = (size_t)(SG_MAX_RECORD_SECONDS * sampleRate);
+		if (maxFrames > 0) samples_.reserve(maxFrames * 2);
+		sampleFrames_ = 0.f;
+		sampleName_ = "Recording...";
+		samplePath_.clear();
+		wavSampleRate_ = sampleRate;
+		pos_ = 0.0;
+		playing_ = false;
+		recording_ = true;
+		resetMarkers();
+		resetPitchTracking();
+		resetConverter();
+	}
+	void stopRecording() {
+		std::lock_guard<std::recursive_mutex> lock(mutex_);
+		if (!recording_) return;
+		recording_ = false;
+		int f = (int)(samples_.size() / 2);
+		if (f > 0) {
+			sampleFrames_ = (float)f;
+			sampleName_ = "Recorded";
+		} else {
+			sampleFrames_ = 0.f;
+			sampleName_.clear();
+		}
+		pos_ = 0.0;
+		playing_ = false;
+		resetConverter();
+	}
+	// PLAY is the only transport that starts the sample. LOOP is a mode:
+	// it makes playback repeat while PLAY is running, but never starts it.
+	void startPlayback() {
+		std::lock_guard<std::recursive_mutex> lock(mutex_);
+		if (samples_.empty()) {
+			playing_ = false;
+			setParam(PLAY_PARAM, 0.f);
+			return;
+		}
+		playing_ = true;
+		pos_ = (double)startFrame();
+		syncRate_ = clockSyncRatio();
+		setParam(PLAY_PARAM, 1.f);
+		stretchNeedsReset_ = true;
+	}
+	void stopPlayback() {
+		std::lock_guard<std::recursive_mutex> lock(mutex_);
+		playing_ = false;
+		pos_ = (double)startFrame();
+		stretchNeedsReset_ = true;
+	}
+	void retrigger() {
+		std::lock_guard<std::recursive_mutex> lock(mutex_);
+		if (recording_ || samples_.empty()) return;
+		playing_ = true;
+		pos_ = (double)startFrame();
+		syncRate_ = clockSyncRatio();
+		setParam(PLAY_PARAM, 1.f);
+		stretchNeedsReset_ = true;
+	}
+
 	static uint16_t readU16(const uint8_t* p) {
 		return (uint16_t)(p[0] | (p[1] << 8));
 	}
@@ -90,14 +448,16 @@ struct SampleGate : Module {
 		return (uint32_t)(p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24));
 	}
 
-	bool loadWav(const std::string& path) {
+	bool loadWav(const std::string& path, bool resetMarkersOnLoad = true) {
 		try {
 			std::vector<uint8_t> data = system::readFile(path);
 			if (data.size() < 12)
 				return false;
 			if (std::memcmp(data.data(), "RIFF", 4) != 0 || std::memcmp(data.data() + 8, "WAVE", 4) != 0)
 				return false;
+
 			uint16_t audioFormat = 0, channels = 0, bitsPerSample = 0;
+			uint32_t sampleRate = 0;
 			std::vector<uint8_t> pcm;
 			size_t pos = 12;
 			while (pos + 8 <= data.size()) {
@@ -109,43 +469,89 @@ struct SampleGate : Module {
 				if (std::memcmp(chunk, "fmt ", 4) == 0 && chunkSize >= 16) {
 					audioFormat = readU16(body);
 					channels = readU16(body + 2);
+					sampleRate = readU32(body + 4);
 					bitsPerSample = readU16(body + 14);
+					// WAVE_FORMAT_EXTENSIBLE stores the real format in the
+					// SubFormat GUID, used by many 24/32-bit DAW exports.
+					if (audioFormat == 0xFFFE && chunkSize >= 40) {
+						uint16_t subFormat = readU16(body + 24);
+						if (subFormat == 1 || subFormat == 3)
+							audioFormat = subFormat;
+					}
 				} else if (std::memcmp(chunk, "data", 4) == 0) {
 					pcm.assign(body, body + chunkSize);
 				}
-				pos += 8 + ((chunkSize + 1) & ~1u); // word alignment
+				pos += 8 + ((chunkSize + 1) & ~1u);
 			}
-			if (pcm.empty() || channels == 0)
+			if (pcm.empty() || channels == 0 || sampleRate == 0)
 				return false;
+
 			uint16_t bytesPerChannel = bitsPerSample / 8;
 			size_t bytesPerFrame = (size_t)channels * bytesPerChannel;
 			if (bytesPerFrame == 0)
 				return false;
-			size_t frames = pcm.size() / bytesPerFrame;
-			samples_.clear();
-			samples_.reserve(frames * 2);
-			if (audioFormat == 1 && bitsPerSample == 16) { // PCM 16-bit
-				for (size_t f = 0; f < frames; f++) {
-					const uint8_t* frame = pcm.data() + f * bytesPerFrame;
-					int16_t l = (int16_t)readU16(frame);
-					int16_t r = channels >= 2 ? (int16_t)readU16(frame + bytesPerChannel) : l;
-					samples_.push_back((float)l / 32768.f);
-					samples_.push_back((float)r / 32768.f);
-				}
-			} else if (audioFormat == 3 && bitsPerSample == 32) { // IEEE float 32-bit
-				for (size_t f = 0; f < frames; f++) {
-					const uint8_t* frame = pcm.data() + f * bytesPerFrame;
-					float l, r;
+			size_t frameCount = pcm.size() / bytesPerFrame;
+			if (frameCount == 0)
+				return false;
+
+			std::vector<float> newSamples;
+			newSamples.reserve(frameCount * 2);
+			auto readFrame = [&](const uint8_t* frame, float& l, float& r) {
+				const uint8_t* right = channels >= 2 ? frame + bytesPerChannel : frame;
+				if (audioFormat == 1 && bitsPerSample == 8) {
+					l = ((float)frame[0] - 128.f) / 128.f;
+					r = ((float)right[0] - 128.f) / 128.f;
+				} else if (audioFormat == 1 && bitsPerSample == 16) {
+					l = (float)(int16_t)readU16(frame) / 32768.f;
+					r = (float)(int16_t)readU16(right) / 32768.f;
+				} else if (audioFormat == 1 && bitsPerSample == 24) {
+					int32_t vl = (int32_t)(frame[0] | (frame[1] << 8) | (frame[2] << 16));
+					int32_t vr = (int32_t)(right[0] | (right[1] << 8) | (right[2] << 16));
+					if (vl & 0x800000) vl |= (int32_t)0xff000000;
+					if (vr & 0x800000) vr |= (int32_t)0xff000000;
+					l = (float)vl / 8388608.f;
+					r = (float)vr / 8388608.f;
+				} else if (audioFormat == 1 && bitsPerSample == 32) {
+					l = (float)(int32_t)readU32(frame) / 2147483648.f;
+					r = (float)(int32_t)readU32(right) / 2147483648.f;
+				} else if (audioFormat == 3 && bitsPerSample == 32) {
 					std::memcpy(&l, frame, 4);
-					std::memcpy(&r, channels >= 2 ? frame + bytesPerChannel : frame, 4);
-					samples_.push_back(l);
-					samples_.push_back(r);
+					std::memcpy(&r, right, 4);
+				} else {
+					l = r = 0.f;
+					return false;
 				}
-			} else {
-				return false; // unsupported format for now
+				return true;
+			};
+			for (size_t f = 0; f < frameCount; f++) {
+				float l = 0.f, r = 0.f;
+				if (!readFrame(pcm.data() + f * bytesPerFrame, l, r))
+					return false;
+				newSamples.push_back(clampF(l, -1.f, 1.f));
+				newSamples.push_back(clampF(r, -1.f, 1.f));
 			}
-			sampleFrames_ = (float)frames;
-			sampleName_ = system::getFilename(path);
+
+			{
+				std::lock_guard<std::recursive_mutex> lock(mutex_);
+				samples_.swap(newSamples);
+				sampleFrames_ = (float)frameCount;
+				wavSampleRate_ = (float)sampleRate;
+				sampleName_ = system::getFilename(path);
+				samplePath_ = path;
+				playing_ = false;
+				recording_ = false;
+				// A load replaces the current sample; never leave REC lit over
+				// the new file. A UI load also starts stopped, so PLAY must not
+				// stay lit over a sample that is no longer running.
+				setParam(REC_PARAM, 0.f);
+				if (resetMarkersOnLoad) {
+					resetMarkers();
+					setParam(PLAY_PARAM, 0.f);
+				}
+				pos_ = resetMarkersOnLoad ? 0.0 : (double)startFrame();
+				resetPitchTracking();
+				resetConverter();
+			}
 			return true;
 		} catch (std::exception&) {
 			return false;
@@ -163,353 +569,1397 @@ struct SampleGate : Module {
 			return;
 		std::string path = pathC;
 		free(pathC);
-		if (path.empty())
-			return;
-		if (!loadWav(path))
-			return;
-		pos_ = 0.0;
-		playing_ = false;
-		gateEnv_ = 0.f;
-		pitchVoct_ = 0.f;
+		if (!path.empty())
+			loadWav(path);
 	}
 
 	void clearSample() {
+		std::lock_guard<std::recursive_mutex> lock(mutex_);
 		samples_.clear();
 		sampleFrames_ = 0.f;
+		wavSampleRate_ = 48000.f;
 		sampleName_.clear();
+		samplePath_.clear();
 		pos_ = 0.0;
 		playing_ = false;
-		gateEnv_ = 0.f;
+		recording_ = false;
+		setParam(REC_PARAM, 0.f);
+		setParam(PLAY_PARAM, 0.f);
+		setParam(LOOP_PARAM, 0.f);
+		resetMarkers();
+		resetPitchTracking();
+		resetConverter();
 	}
 
-	// Simple monophonic pitch estimator (autocorrelation). Good enough for MVP;
-	// harmonics will use FFT in later phases.
-	float estimatePitch(const float* mix, int len, float sampleRate) {
-		if (len < 64 || sampleRate <= 0)
-			return 0.f;
-		int maxLag = std::min(len / 2, 2048);
-		int bestLag = 0;
-		float bestScore = 0.f;
-		for (int lag = 16; lag <= maxLag; lag++) {
-			float num = 0.f, den = 0.f;
-			for (int i = 0; i + lag < len; i++) {
-				float a = mix[i];
-				float b = mix[i + lag];
-				num += a * b;
-				den += a * a + b * b;
-			}
-			if (den <= 1e-8f)
+	void detectChordPeaks(float sampleRate) {
+		chordCount_ = 0;
+		if (sampleRate <= 0.f)
+			return;
+		const int nfft = SG_PITCH_FFT;
+		const int half = nfft / 2;
+		int minBin = std::max(1, (int)(SG_PITCH_MIN_HZ * nfft / sampleRate));
+		int maxBin = std::min(half - 1, (int)(SG_PITCH_MAX_HZ * nfft / sampleRate));
+		if (maxBin <= minBin + 2)
+			return;
+
+		auto binPower = [&](int k) -> float {
+			if (k <= 0) return pitchFftSpec_[0];
+			if (k >= half) return pitchFftSpec_[1];
+			return pitchFftSpec_[2 * k];
+		};
+
+		float maxPow = 1e-12f;
+		for (int k = minBin; k <= maxBin; k++)
+			maxPow = std::max(maxPow, binPower(k));
+
+		struct Peak { float power; float voct; int bin; };
+		Peak peaks[32];
+		int peakCount = 0;
+		for (int k = minBin + 1; k < maxBin && peakCount < 32; k++) {
+			float p0 = binPower(k - 1);
+			float p1 = binPower(k);
+			float p2 = binPower(k + 1);
+			if (p1 < p0 || p1 < p2)
 				continue;
-			float score = num / den;
-			if (score > bestScore) {
-				bestScore = score;
-				bestLag = lag;
+			if (p1 < maxPow * 0.02f)
+				continue;
+			// Parabolic interpolation on log-power for bin frequency.
+			float lp0 = logf(p0 + 1e-12f);
+			float lp1 = logf(p1 + 1e-12f);
+			float lp2 = logf(p2 + 1e-12f);
+			float denom = lp0 - 2.f * lp1 + lp2;
+			float delta = 0.f;
+			if (fabsf(denom) > 1e-9f)
+				delta = clampF(0.5f * (lp0 - lp2) / denom, -0.5f, 0.5f);
+			float freq = ((float)k + delta) * sampleRate / (float)nfft;
+			if (freq < SG_PITCH_MIN_HZ || freq > SG_PITCH_MAX_HZ)
+				continue;
+			Peak pk;
+			pk.power = p1;
+			pk.voct = log2f(freq / 261.6256f);
+			pk.bin = k;
+			peaks[peakCount++] = pk;
+		}
+		if (peakCount <= 0)
+			return;
+
+		std::sort(peaks, peaks + peakCount, [sampleRate, nfft](const Peak& a, const Peak& b) {
+			// Bias slightly toward lower frequencies to favor fundamentals
+			// over their harmonics when powers are close.
+			float fa = std::max(20.f, ((float)a.bin) * sampleRate / (float)nfft);
+			float fb = std::max(20.f, ((float)b.bin) * sampleRate / (float)nfft);
+			float sa = a.power * (1.f + 40.f / fa);
+			float sb = b.power * (1.f + 40.f / fb);
+			return sa > sb;
+		});
+
+		// Pick strongest peaks, suppress obvious harmonics and duplicate
+		// semitones. Prefer lower octave when the same pitch class appears.
+		for (int i = 0; i < peakCount && chordCount_ < chordVoices_; i++) {
+			float voct = roundf(peaks[i].voct * 12.f) / 12.f;
+			// If the lower octave has meaningful energy, prefer it. This
+			// counters the common case where harmonics dominate fundamentals.
+			float lowerVoct = voct - 1.f;
+			float lowerFreq = 261.6256f * powf(2.f, lowerVoct);
+			if (lowerFreq >= SG_PITCH_MIN_HZ) {
+				int lk = (int)roundf(lowerFreq * (float)nfft / sampleRate);
+				if (lk >= minBin && lk <= maxBin) {
+					float lp = binPower(lk);
+					if (lp > peaks[i].power * 0.15f)
+						voct = lowerVoct;
+				}
+			}
+			bool skip = false;
+			int octaveConflict = -1;
+			for (int j = 0; j < chordCount_; j++) {
+				float diff = voct - chordVoct_[j];
+				float semis = fabsf(diff) * 12.f;
+				float nearestSemi = roundf(semis);
+				if (fabsf(semis - nearestSemi) < 0.6f && (int)nearestSemi % 12 == 0) {
+					if (diff < -0.5f) {
+						// Same pitch class but lower: prefer the lower one.
+						octaveConflict = j;
+					} else {
+						skip = true;
+					}
+					break;
+				}
+			}
+			if (skip)
+				continue;
+			// Harmonic suppression: skip if near an integer multiple of an
+			// already-selected lower note. If it's a subharmonic of a selected
+			// higher note, replace the higher note.
+			int harmonicReplace = -1;
+			for (int j = 0; j < chordCount_; j++) {
+				float baseFreq = 261.6256f * powf(2.f, chordVoct_[j]);
+				float freq = 261.6256f * powf(2.f, voct);
+				if (baseFreq <= 0.f)
+					continue;
+				float ratio = freq / baseFreq;
+				float nearest = roundf(ratio);
+				if (nearest >= 2.f && nearest <= 6.f && fabsf(ratio - nearest) < 0.08f) {
+					skip = true; // this is a harmonic of an already-selected lower note
+					break;
+				}
+				// Check if the already-selected note is a harmonic of this one.
+				float invRatio = baseFreq / freq;
+				float invNearest = roundf(invRatio);
+				if (invNearest >= 2.f && invNearest <= 6.f && fabsf(invRatio - invNearest) < 0.08f) {
+					harmonicReplace = j;
+				}
+			}
+			if (skip)
+				continue;
+			if (octaveConflict >= 0) {
+				chordVoct_[octaveConflict] = voct;
+			} else if (harmonicReplace >= 0) {
+				chordVoct_[harmonicReplace] = voct;
+			} else {
+				chordVoct_[chordCount_++] = voct;
 			}
 		}
-		if (bestLag == 0 || bestScore < 0.2f)
-			return 0.f;
-		float freq = sampleRate / (float)bestLag;
-		// Rack V/Oct: C4 = 261.6256 Hz at 0V.
-		return log2f(freq / 261.6256f);
+		if (chordCount_ > 1)
+			std::sort(chordVoct_, chordVoct_ + chordCount_);
+	}
+
+	void commitStableChord(const float* src, int count) {
+		int n = std::max(0, std::min(count, SG_MAX_CHORD_VOICES));
+		if (n <= 0)
+			return;
+		float next[SG_MAX_CHORD_VOICES];
+		for (int i = 0; i < n; i++)
+			next[i] = src[i];
+		if (stableChordCount_ > 0) {
+			for (int i = 0; i < n; i++) {
+				// Shift by octaves to be closest to the nearest previous
+				// stable voice, preventing octave-jump artifacts.
+				float best = next[i];
+				float bestDist = 1e9f;
+				for (int oct = -1; oct <= 1; oct++) {
+					float cand = next[i] + (float)oct;
+					float d = 1e9f;
+					for (int j = 0; j < stableChordCount_; j++)
+						d = std::min(d, fabsf(cand - stableChordVoct_[j]));
+					if (d < bestDist) {
+						bestDist = d;
+						best = cand;
+					}
+				}
+				next[i] = clampF(best, -4.f, 4.f);
+			}
+			std::sort(next, next + n);
+		}
+		stableChordCount_ = n;
+		for (int i = 0; i < n; i++)
+			stableChordVoct_[i] = next[i];
+	}
+
+	// Monophonic YIN pitch detector. Runs every SG_PITCH_UPDATE samples on a
+	// SG_PITCH_WINDOW window, never per process block. YIN's cumulative mean
+	// normalized difference rejects most octave-up errors that plain
+	// autocorrelation produces on harmonic-rich instruments.
+	float estimatePitch(const float* mix, int len, float sampleRate, float& voct) {
+		chordCount_ = 0;
+		if (len < 128 || sampleRate <= 0.f || len > SG_PITCH_WINDOW)
+			return false;
+
+		// Remove DC and reject silence before looking for a period.
+		double mean = 0.0;
+		for (int i = 0; i < len; i++)
+			mean += (double)mix[i];
+		mean /= (double)len;
+		double energy = 0.0;
+		for (int i = 0; i < len; i++) {
+			double v = (double)mix[i] - mean;
+			energy += v * v;
+		}
+		if (energy < 1e-8)
+			return false;
+
+		const int minLag = std::max(16, (int)(sampleRate / SG_PITCH_MAX_HZ));
+		int maxLag = std::min(len / 2, (int)(sampleRate / SG_PITCH_MIN_HZ));
+		if (maxLag <= minLag + 1)
+			return false;
+
+		// Autocorrelation through the FFT. The 4096-sample window is
+		// zero-padded to 8192 so the circular correlation equals the linear
+		// one for every lag we inspect. PFFFT output order is
+		// [DC, Nyquist, Re/Im pairs].
+		for (int i = 0; i < SG_PITCH_FFT; i++)
+			pitchFftIn_[i] = 0.f;
+		for (int i = 0; i < len; i++)
+			pitchFftIn_[i] = (float)((double)mix[i] - mean);
+		pitchFft_.rfft(pitchFftIn_, pitchFftSpec_);
+		pitchFftSpec_[0] *= pitchFftSpec_[0];
+		pitchFftSpec_[1] *= pitchFftSpec_[1];
+		for (int k = 2; k < SG_PITCH_FFT; k += 2) {
+			float re = pitchFftSpec_[k];
+			float im = pitchFftSpec_[k + 1];
+			pitchFftSpec_[k] = re * re + im * im;
+			pitchFftSpec_[k + 1] = 0.f;
+		}
+		detectChordPeaks(sampleRate);
+		pitchFft_.irfft(pitchFftSpec_, pitchFftAcf_);
+
+		// Prefix energy for the overlap-corrected difference function.
+		float ePrefix[SG_PITCH_WINDOW + 1];
+		ePrefix[0] = 0.f;
+		for (int i = 0; i < len; i++) {
+			float v = (float)((double)mix[i] - mean);
+			ePrefix[i + 1] = ePrefix[i] + v * v;
+		}
+
+		float diff[SG_PITCH_WINDOW / 2 + 2] = {};
+		float dPrime[SG_PITCH_WINDOW / 2 + 2] = {};
+		const float fftScale = 1.f / (float)SG_PITCH_FFT;
+
+		// Difference function d(tau) = sum (x[i] - x[i+tau])^2.
+		for (int lag = 1; lag <= maxLag; lag++) {
+			float e1 = ePrefix[len - lag];
+			float e2 = ePrefix[len] - ePrefix[lag];
+			float acf = pitchFftAcf_[lag] * fftScale;
+			float d = e1 + e2 - 2.f * acf;
+			diff[lag] = d > 0.f ? d : 0.f;
+		}
+
+		// Cumulative mean normalized difference d'(tau).
+		double running = 0.0;
+		dPrime[0] = 1.f;
+		for (int lag = 1; lag <= maxLag; lag++) {
+			running += diff[lag];
+			dPrime[lag] = running > 1e-12 ? (float)((double)diff[lag] * (double)lag / running) : 1.f;
+		}
+
+		// First local minimum below the confidence threshold is the period.
+		int tau = -1;
+		for (int lag = minLag + 1; lag < maxLag; lag++) {
+			if (dPrime[lag] < SG_PITCH_YIN_THRESHOLD &&
+					dPrime[lag] <= dPrime[lag - 1] &&
+					dPrime[lag] <= dPrime[lag + 1]) {
+				tau = lag;
+				break;
+			}
+		}
+		if (tau < 0) {
+			// Weak but usable minimum (noisy or heavily damped notes).
+			float best = 1e9f;
+			for (int lag = minLag; lag <= maxLag; lag++) {
+				if (dPrime[lag] < best) {
+					best = dPrime[lag];
+					tau = lag;
+				}
+			}
+			if (tau < 0 || best > SG_PITCH_YIN_FALLBACK)
+				return false;
+		}
+
+		// Verify periodicity at the chosen lag. This rejects noise and
+		// inharmonic material even when the normalized difference has a
+		// chance minimum. The autocorrelation is already available.
+		float e1 = ePrefix[len - tau];
+		float e2 = ePrefix[len] - ePrefix[tau];
+		float acf = pitchFftAcf_[tau] * fftScale;
+		float correlation = acf / std::sqrt(e1 * e2 + 1e-12f);
+		if (correlation < SG_PITCH_MIN_CORRELATION)
+			return false;
+
+		// Parabolic interpolation around the integer period.
+		float period = (float)tau;
+		if (tau > 1 && tau < maxLag) {
+			float y0 = dPrime[tau - 1];
+			float y1 = dPrime[tau];
+			float y2 = dPrime[tau + 1];
+			float denom = y0 - 2.f * y1 + y2;
+			if (fabsf(denom) > 1e-9f) {
+				float delta = 0.5f * (y0 - y2) / denom;
+				delta = clampF(delta, -0.5f, 0.5f);
+				period += delta;
+			}
+		}
+		if (period <= 0.f)
+			return false;
+		float freq = sampleRate / period;
+		if (freq < SG_PITCH_MIN_HZ || freq > SG_PITCH_MAX_HZ)
+			return false;
+		voct = log2f(freq / 261.6256f);
+		return true;
+	}
+
+	void pushPitchSample(float x, float sampleRate) {
+		pitchRing_[pitchRingPos_] = x;
+		pitchRingPos_ = (pitchRingPos_ + 1) % SG_PITCH_WINDOW;
+		if (pitchRingCount_ < SG_PITCH_WINDOW)
+			pitchRingCount_++;
+		if (++pitchUpdateCounter_ < SG_PITCH_UPDATE)
+			return;
+		pitchUpdateCounter_ = 0;
+		if (pitchRingCount_ < SG_PITCH_WINDOW)
+			return;
+		float buf[SG_PITCH_WINDOW];
+		if (pitchRingCount_ < SG_PITCH_WINDOW) {
+			for (int i = 0; i < pitchRingCount_; i++)
+				buf[i] = pitchRing_[i];
+		} else {
+			for (int i = 0; i < SG_PITCH_WINDOW; i++)
+				buf[i] = pitchRing_[(pitchRingPos_ + i) % SG_PITCH_WINDOW];
+		}
+		float v = 0.f;
+		// Only valid, pitched frames enter the history. If a frame is
+		// unpitched, the median keeps the last stable note instead of
+		// injecting zeros that would drag the pitch toward C4.
+		if (estimatePitch(buf, pitchRingCount_, sampleRate, v))
+			pushPitch(v);
 	}
 
 	void process(const ProcessArgs& args) override {
-		if (inputs[GATE_TRIG_INPUT].isConnected()) {
-			if (trig_.process(rescale(inputs[GATE_TRIG_INPUT].getVoltage(), 0.01f, 1.f, 0.f, 1.f)) && !playing_) {
-				playing_ = true;
-				pos_ = 0.0;
-				gateEnv_ = 1.f;
-			}
+		std::lock_guard<std::recursive_mutex> lock(mutex_);
+		const float dt = args.sampleTime;
+		clockSinceEdge_ += dt;
+		if (clockPulse_ > 0.f)
+			clockPulse_ = std::max(0.f, clockPulse_ - dt);
+		// A patch saved while recording must never wipe its sample on load.
+		if (firstProcess_) {
+			firstProcess_ = false;
+			if (paramOn(REC_PARAM))
+				setParam(REC_PARAM, 0.f);
 		}
-		if (inputs[CLOCK_INPUT].isConnected()) {
-			if (clockTrig_.process(rescale(inputs[CLOCK_INPUT].getVoltage(), 0.01f, 5.f, 0.f, 1.f)) && !playing_) {
-				playing_ = true;
-				pos_ = 0.0;
-				gateEnv_ = 1.f;
-			}
+
+		// Normalize one-channel patches: a single connected input is copied to
+		// both channels so stereo recordings and the analyzer stay centered.
+		bool leftConnected = inputs[AUDIO_L_INPUT].isConnected();
+		bool rightConnected = inputs[AUDIO_R_INPUT].isConnected();
+		float inL = leftConnected ? inputs[AUDIO_L_INPUT].getVoltage() : 0.f;
+		float inR = rightConnected ? inputs[AUDIO_R_INPUT].getVoltage() : 0.f;
+		if (leftConnected && !rightConnected)
+			inR = inL;
+		else if (!leftConnected && rightConnected)
+			inL = inR;
+
+		bool rec = paramOn(REC_PARAM);
+		bool play = paramOn(PLAY_PARAM);
+		bool loopOn = paramOn(LOOP_PARAM);
+
+		// Transport trigger inputs toggle the same state as the buttons.
+		if (inputs[REC_TRIG_INPUT].isConnected() && recTrig_.process(rescale(inputs[REC_TRIG_INPUT].getVoltage(), 0.1f, 1.f, 0.f, 1.f))) {
+			rec = !rec;
+			setParam(REC_PARAM, rec ? 1.f : 0.f);
 		}
-		if (inputs[RESET_INPUT].isConnected()) {
-			if (trig_.process(rescale(inputs[RESET_INPUT].getVoltage(), 0.01f, 1.f, 0.f, 1.f)) && !playing_) {
-				playing_ = true;
-				pos_ = 0.0;
-				gateEnv_ = 1.f;
-			}
+		if (inputs[PLAY_TRIG_INPUT].isConnected() && playTrig_.process(rescale(inputs[PLAY_TRIG_INPUT].getVoltage(), 0.1f, 1.f, 0.f, 1.f))) {
+			play = !play;
+			setParam(PLAY_PARAM, play ? 1.f : 0.f);
 		}
+		if (inputs[LOOP_TRIG_INPUT].isConnected() && loopTrig_.process(rescale(inputs[LOOP_TRIG_INPUT].getVoltage(), 0.1f, 1.f, 0.f, 1.f))) {
+			loopOn = !loopOn;
+			setParam(LOOP_PARAM, loopOn ? 1.f : 0.f);
+		}
+
+		bool prevRec = wasRec_, prevPlay = wasPlay_;
+		bool recChanged = rec != prevRec;
+		bool playChanged = play != prevPlay;
+
+		bool newRec = rec, newPlay = play, newLoop = loopOn;
+		// REC and PLAY are transport states and remain mutually exclusive.
+		// LOOP is only a playback mode: it never starts or stops playback.
+		if (recChanged && newRec)
+			newPlay = false;
+		if (playChanged && newPlay)
+			newRec = false;
+		if (!recChanged && !playChanged && newRec) {
+			// Quarantine a patch with both transport states restored on.
+			newPlay = false;
+		}
+
+		if (newPlay && samples_.empty() && !recording_) {
+			newPlay = false;
+			setParam(PLAY_PARAM, 0.f);
+		}
+		if (newLoop && samples_.empty() && !recording_) {
+			newLoop = false;
+			setParam(LOOP_PARAM, 0.f);
+		}
+
+		if (newRec != rec) setParam(REC_PARAM, newRec ? 1.f : 0.f);
+		if (newPlay != play) setParam(PLAY_PARAM, newPlay ? 1.f : 0.f);
+		if (newLoop != loopOn) setParam(LOOP_PARAM, newLoop ? 1.f : 0.f);
+
+		if (newRec != prevRec) {
+			if (newRec) startRecording(args.sampleRate);
+			else stopRecording();
+		}
+		if (newPlay != prevPlay) {
+			if (newPlay) startPlayback();
+			else stopPlayback();
+		}
+
+		// Clock: measure the tempo. In tempo-sync mode the clock never
+		// restarts playback; the transport buttons and RESET do that.
+		bool clockConnected = inputs[CLOCK_INPUT].isConnected();
+		bool clockEdge = false;
+		if (clockConnected && clockTrig_.process(rescale(inputs[CLOCK_INPUT].getVoltage(), 0.1f, 1.f, 0.f, 1.f))) {
+			clockEdge = true;
+			clockPulse_ = 0.08f;
+			if (clockHaveEdge_) {
+				double interval = clockSinceEdge_;
+				if (interval > 0.003 && interval < 8.0) {
+					double med = clockMedianPeriod();
+					if (med > 0.0 && (interval > med * 1.5 || interval < med * 0.5)) {
+						// Tempo jump or clock restart: drop the history and wait
+						// one full interval before locking to the new tempo.
+						clockPeriodCount_ = 0;
+						clockPeriodPos_ = 0;
+					} else {
+						clockPeriods_[clockPeriodPos_] = interval;
+						clockPeriodPos_ = (clockPeriodPos_ + 1) % 4;
+						if (clockPeriodCount_ < 4)
+							clockPeriodCount_++;
+						double period = clockMedianPeriod();
+						if (period > 0.0) {
+							float bpm = (float)(60.0 / (period * (double)std::max(1, clockPpqn_)));
+							if (bpm >= 5.f && bpm <= 400.f) {
+								clockBpm_ = bpm;
+								clockActive_ = true;
+							}
+						}
+					}
+				} else {
+					clockPeriodCount_ = 0;
+					clockPeriodPos_ = 0;
+					clockActive_ = false;
+				}
+			}
+			clockHaveEdge_ = true;
+			clockSinceEdge_ = 0.0;
+		}
+		if (!clockConnected) {
+			clockBpm_ = 0.f;
+			clockActive_ = false;
+			clockHaveEdge_ = false;
+			clockSinceEdge_ = 0.0;
+			clockPeriodCount_ = 0;
+			clockPeriodPos_ = 0;
+		} else if (clockPeriodCount_ > 0) {
+			double period = clockMedianPeriod();
+			if (period > 0.0 && clockSinceEdge_ > period * 2.5 + 0.1)
+				clockActive_ = false;
+		}
+		// Reset/gate inputs.
+		if (inputs[RESET_INPUT].isConnected() && resetTrig_.process(rescale(inputs[RESET_INPUT].getVoltage(), 0.1f, 1.f, 0.f, 1.f))) {
+			pos_ = (double)startFrame();
+		}
+		if (clockEdge && clockMode_ == 1) {
+			retrigger();
+		}
+		if (inputs[GATE_TRIG_INPUT].isConnected() && gateTrig_.process(rescale(inputs[GATE_TRIG_INPUT].getVoltage(), 0.1f, 1.f, 0.f, 1.f))) {
+			retrigger();
+		}
+
+		// Smooth tempo changes so the varispeed ratio does not jump.
+		float syncTarget = clockSyncRatio();
+		float syncCoeff = 1.f - expf(-dt / 0.020f);
+		syncRate_ += (syncTarget - syncRate_) * syncCoeff;
 
 		float outL = 0.f, outR = 0.f;
-		if (playing_ && !samples_.empty()) {
-			int frames = sampleFrames_ > 0.f ? (int)sampleFrames_ : (int)(samples_.size() / 2);
-			if (frames > 0) {
-				int idx = (int)pos_;
-				if (idx < frames) {
-					outL = samples_[idx * 2];
-					outR = samples_[idx * 2 + 1];
+		if (recording_) {
+			samples_.push_back(clampF(inL / 5.f, -1.f, 1.f));
+			samples_.push_back(clampF(inR / 5.f, -1.f, 1.f));
+			int f = (int)(samples_.size() / 2);
+			sampleFrames_ = (float)f;
+			outL = inL;
+			outR = inR;
+			if (f >= (int)(SG_MAX_RECORD_SECONDS * args.sampleRate)) {
+				setParam(REC_PARAM, 0.f);
+				stopRecording();
+			}
+		} else if (playing_ && !samples_.empty()) {
+			int f = frames();
+			int s = startFrame();
+			int e = endFrameClamped();
+			bool doLoop = paramOn(LOOP_PARAM);
+			bool freeze = paramOn(FREEZE_PARAM);
+			if (freezeWasOn_ && !freeze)
+				stretchNeedsReset_ = true;
+			freezeWasOn_ = freeze;
+			if (stretchMode_ != 0 && !freeze && f > 0) {
+				float voct = clampF(inputs[V_OCT_INPUT].isConnected() ? inputs[V_OCT_INPUT].getVoltage() : 0.f, -4.f, 4.f);
+				float pitch = (float)powf(2.f, voct);
+				float rateRatio = (float)(wavSampleRate_ / args.sampleRate);
+				if (stretchNeedsReset_ || stretchLastMode_ != stretchMode_ || stretchLastS_ != s || stretchLastE_ != e || stretchLastLoop_ != doLoop || stretchLastR_ != rateRatio) {
+					SGStretcher::Source src;
+					src.data = samples_.data();
+					src.frames = f;
+					src.start = s;
+					src.end = e;
+					src.rateRatio = rateRatio;
+					src.loop = doLoop;
+					stretcher_.reset((SGStretcher::Mode)stretchMode_, src, pos_);
+					stretchLastMode_ = stretchMode_;
+					stretchLastS_ = s;
+					stretchLastE_ = e;
+					stretchLastLoop_ = doLoop;
+					stretchLastR_ = rateRatio;
+					stretchNeedsReset_ = false;
 				}
-				pos_ += 1.0 / args.sampleRate;
-				if (pos_ >= frames) {
-					pos_ = 0.0;
+				if (pos_ < (double)s || pos_ >= (double)e)
+					pos_ = (double)s;
+				float sl = 0.f, sr = 0.f;
+				if (stretcher_.render(sl, sr, syncRate_, pitch)) {
+					outL = sl * 5.f;
+					outR = sr * 5.f;
+					pos_ = stretcher_.position();
+				} else {
 					playing_ = false;
-					gateEnv_ = 0.f;
+					pos_ = (double)s;
+					setParam(PLAY_PARAM, 0.f);
+					stretchNeedsReset_ = true;
+				}
+			} else if (f > 0) {
+				if (pos_ < (double)s || pos_ >= (double)e)
+					pos_ = (double)s;
+				int i0 = (int)pos_;
+				if (i0 < 0) i0 = 0;
+				if (i0 >= f) i0 = f - 1;
+				bool doLoop = paramOn(LOOP_PARAM);
+				int i1 = i0 + 1;
+				if (i1 >= e)
+					i1 = doLoop ? s : i0;
+				if (i1 < 0) i1 = 0;
+				if (i1 >= f) i1 = f - 1;
+				float frac = (float)(pos_ - (double)i0);
+				frac = clampF(frac, 0.f, 1.f);
+				outL = (samples_[i0 * 2] * (1.f - frac) + samples_[i1 * 2] * frac) * 5.f;
+				outR = (samples_[i0 * 2 + 1] * (1.f - frac) + samples_[i1 * 2 + 1] * frac) * 5.f;
+				if (!paramOn(FREEZE_PARAM)) {
+					float voct = inputs[V_OCT_INPUT].isConnected() ? inputs[V_OCT_INPUT].getVoltage() : 0.f;
+					voct = clampF(voct, -4.f, 4.f);
+					double rate = (double)wavSampleRate_ / args.sampleRate * (double)powf(2.f, voct) * (double)syncRate_;
+					if (rate < 0.001) rate = 0.001;
+					if (rate > 64.0) rate = 64.0;
+					pos_ += rate;
+					if (pos_ >= (double)e) {
+						if (doLoop) {
+							double span = (double)(e - s);
+							if (span < 1.0) span = 1.0;
+							pos_ = (double)s + std::fmod(pos_ - (double)s, span);
+						} else {
+							playing_ = false;
+							pos_ = (double)s;
+							setParam(PLAY_PARAM, 0.f);
+						}
+					}
+				}
+			}
+		} else if (playing_) {
+			// The sample disappeared while PLAY/LOOP was on.
+			playing_ = false;
+			setParam(PLAY_PARAM, 0.f);
+			setParam(LOOP_PARAM, 0.f);
+		}
+
+		// The converter follows the sample playback while it is sounding,
+		// otherwise it follows the live audio input. This keeps the top audio
+		// input useful both for recording and for live conversion.
+		float analysisMono = 0.f;
+		float analysisLevel = 0.f;
+		if (playing_ && !samples_.empty()) {
+			analysisMono = 0.5f * (outL + outR) / 5.f;
+			// Gate level must not cancel on out-of-phase stereo material.
+			analysisLevel = std::max(fabsf(outL), fabsf(outR)) / 5.f;
+		} else {
+			analysisMono = 0.5f * (inL + inR) / 5.f;
+			analysisLevel = std::max(fabsf(inL), fabsf(inR)) / 5.f;
+		}
+		pushPitchSample(analysisMono, args.sampleRate);
+		float absMono = analysisLevel;
+
+		// Envelope follower for the gate.
+		float attackCoeff = 1.f - expf(-dt / 0.001f);
+		float releaseCoeff = 1.f - expf(-dt / 0.035f);
+		convEnv_ += (absMono - convEnv_) * (absMono > convEnv_ ? attackCoeff : releaseCoeff);
+
+		// Fast/slow envelopes for transient detection in GROOVE mode.
+		float fastCoeff = 1.f - expf(-dt / 0.0015f);
+		float slowCoeff = 1.f - expf(-dt / 0.080f);
+		fastEnv_ += (absMono - fastEnv_) * fastCoeff;
+		slowEnv_ += (absMono - slowEnv_) * slowCoeff;
+		if (grooveCooldown_ > 0.f)
+			grooveCooldown_ = std::max(0.f, grooveCooldown_ - dt);
+		if (harmonyLockout_ > 0.f)
+			harmonyLockout_ = std::max(0.f, harmonyLockout_ - dt);
+		if (harmonyChordRefresh_ > 0.f) {
+			harmonyChordRefresh_ = std::max(0.f, harmonyChordRefresh_ - dt);
+			if (harmonyChordRefresh_ == 0.f && chordCount_ > 0) {
+				stableChordCount_ = chordCount_;
+				for (int i = 0; i < chordCount_; i++)
+					stableChordVoct_[i] = chordVoct_[i];
+			}
+		}
+		bool onset = false;
+		if (grooveCooldown_ <= 0.f && fastEnv_ > 0.008f && fastEnv_ > slowEnv_ * 2.0f + 0.004f) {
+			onset = true;
+			grooveCooldown_ = 0.030f;
+		}
+
+		float prob = clampF(params[PROB_PARAM].getValue(), 0.f, 1.f);
+		int mode = (int)std::lround(params[MODE_PARAM].getValue());
+		if (mode < 0) mode = 0;
+		if (mode > 2) mode = 2;
+		if (mode != lastMode_) {
+			// The cyclic mode switch moved: clear the converter state that
+			// was hanging from the previous mode (gate/envelope/pitch/groove).
+			lastMode_ = mode;
+			resetConverter();
+		}
+		float gateDur = gateDuration_ > 0.f ? gateDuration_ : 0.012f;
+
+		float est = pitchEst();
+		if (mode == 1)
+			est = roundf(est * 12.f) / 12.f;
+
+		bool gate = false;
+		if (mode == 2) {
+			// GROOVE: hold the last detected pitch and emit gates on onsets.
+			if (onset && pitchHistCount_ > 0) {
+				pitchTarget_ = est;
+				pitchTargetSet_ = true;
+			}
+			if (!pitchTargetSet_ && pitchHistCount_ > 0) {
+				pitchTarget_ = est;
+				pitchTargetSet_ = true;
+			}
+			if (onset && random01() < prob)
+				grooveGateTimer_ = gateDur;
+			if (grooveGateTimer_ > 0.f) {
+				grooveGateTimer_ -= dt;
+				gate = true;
+			}
+		} else if (mode == 1) {
+			// HARMONY: global chord gate with polyphonic voicing. The gate fires
+			// on detected chord onsets, with a lockout to avoid roll/redoble on
+			// sustained attacks. Chord voicing is committed on onset to keep
+			// pitches stable between attacks.
+			if (onset && pitchHistCount_ > 0) {
+				pitchTarget_ = est;
+				pitchTargetSet_ = true;
+			}
+			if (!pitchTargetSet_ && pitchHistCount_ > 0) {
+				pitchTarget_ = est;
+				pitchTargetSet_ = true;
+			}
+			if (stableChordCount_ == 0 && chordCount_ > 0) {
+				stableChordCount_ = chordCount_;
+				for (int i = 0; i < chordCount_; i++)
+					stableChordVoct_[i] = chordVoct_[i];
+			}
+			if (onset && harmonyLockout_ <= 0.f) {
+				if (chordCount_ > 0) {
+					// Commit only the 2 most stable voices at onset to avoid
+					// stale-window octave/harmonic artifacts; the refresh fills
+					// the full voicing.
+					int n = std::min(chordCount_, 2);
+					stableChordCount_ = n;
+					for (int i = 0; i < n; i++)
+						stableChordVoct_[i] = chordVoct_[i];
+				}
+				// The 4096-sample window still contains old audio at onset;
+				// refresh once it has filled with the new chord.
+				harmonyChordRefresh_ = 0.10f;
+				if (random01() < prob) {
+					grooveGateTimer_ = gateDur;
+					harmonyLockout_ = 0.12f;
+				} else {
+					harmonyLockout_ = 0.12f;
+				}
+			}
+			if (grooveGateTimer_ > 0.f) {
+				grooveGateTimer_ -= dt;
+				gate = true;
+			}
+		} else {
+			// MELODY: monophonic pitch. Pitch moves smaller than the deadband
+			// are ignored so waveform oscillation is not read as a new note,
+			// while real intervals jump immediately.
+			float diff = est - pitchTarget_;
+			bool pitchChanged = fabsf(diff) > SG_PITCH_DEADBAND;
+			if (pitchChanged)
+				pitchTarget_ = est;
+			est = pitchTarget_;
+			if (pitchHistCount_ > 0)
+				pitchTargetSet_ = true;
+			if (onset && pitchHistCount_ > 0) {
+				pitchTarget_ = est;
+			}
+			if (gateDuration_ <= 0.f) {
+				// Envelope-follow gate: stays open while the signal has level.
+				// On a new onset or pitch change, briefly drop the gate so
+				// ADSRs retrigger.
+				bool wasOpen = gateOpen_;
+				bool active = convEnv_ > (gateOpen_ ? 0.003f : 0.006f);
+				if (gateOpen_) {
+					if (active) {
+						gateHold_ = 0.06f;
+					} else if (convEnv_ < 0.0015f) {
+						gateOpen_ = false;
+						gateBlocked_ = false;
+						gateHold_ = 0.f;
+					} else {
+						gateHold_ -= dt;
+						if (gateHold_ <= 0.f) {
+							gateOpen_ = false;
+							gateBlocked_ = false;
+							gateHold_ = 0.f;
+						}
+					}
+				} else if (active && !gateBlocked_) {
+					if (random01() < prob) {
+						gateOpen_ = true;
+						gateHold_ = 0.06f;
+					} else {
+						gateBlocked_ = true;
+					}
+				} else if (!active) {
+					gateBlocked_ = false;
+				}
+				gate = gateOpen_;
+				bool noteChange = onset || (pitchChanged && pitchHistCount_ > 0);
+				if (noteChange && wasOpen && gateOpen_)
+					retrigGap_ = 0.005f;
+				if (retrigGap_ > 0.f) {
+					retrigGap_ -= dt;
+					gate = false;
+				}
+			} else {
+				if (onset && random01() < prob)
+					grooveGateTimer_ = gateDur;
+				if (grooveGateTimer_ > 0.f) {
+					grooveGateTimer_ -= dt;
+					gate = true;
 				}
 			}
 		}
-		if (!playing_)
-			gateEnv_ = 0.f;
 
-		if (inputs[V_OCT_INPUT].isConnected()) {
-			pitchVoct_ = inputs[V_OCT_INPUT].getVoltage();
-			pushPitch(pitchVoct_);
-		} else {
-			float mixBuf[4096];
-			int n = 0;
-			if (inputs[AUDIO_L_INPUT].isConnected() || inputs[AUDIO_R_INPUT].isConnected()) {
-				while (n < 4096) {
-					float l = inputs[AUDIO_L_INPUT].getVoltage(n);
-					float r = inputs[AUDIO_R_INPUT].getVoltage(n);
-					mixBuf[n++] = 0.5f * (l + r);
-				}
-			} else if (playing_ && !samples_.empty()) {
-				int frames = sampleFrames_ > 0.f ? (int)sampleFrames_ : (int)(samples_.size() / 2);
-				int start = (int)pos_;
-				while (n < 4096 && start + n < frames) {
-					int idx = start + n;
-					if (idx >= 0 && idx < frames)
-						mixBuf[n] = 0.5f * (samples_[idx * 2] + samples_[idx * 2 + 1]);
-					n++;
+		// S&H is Sample & Hold on the V/Oct output: while the converter is
+		// sounding (gate open or playing) random pitch jitters fire with
+		// probability PROB; the knob scales the amplitude and the rate of
+		// the variations.
+		float sh = clampF(params[SH_PARAM].getValue(), 0.f, 1.f);
+		bool sounding = gate || playing_;
+		float voctOut = 0.f;
+		if (inputs[V_OCT_INPUT].isConnected())
+			voctOut = inputs[V_OCT_INPUT].getVoltage();
+		else if (sounding || pitchTargetSet_)
+			voctOut = pitchTarget_;
+		pitchVoct_ = clampF(voctOut, -4.f, 4.f);
+		if (sh > 0.f && sounding) {
+			// One variation per ~44 ms at low knob, faster as it rises.
+			float interval = (float)args.sampleRate * (0.044f * (1.f - 0.8f * sh) + 0.004f);
+			if (varyCounter_ >= interval) {
+				varyCounter_ = 0.f;
+				if (random01() < prob) {
+					// About +/- 8 cents at low knob, up to +/- 32 cents at max.
+					float jitterVoct = (random01() * 2.f - 1.f) * (0.067f + 0.267f * sh);
+					pitchVoct_ += jitterVoct;
 				}
 			}
-			updatePitchEstimate(mixBuf, n, args.sampleRate);
-			pitchVoct_ = pitchEst();
+			varyCounter_ += 1.f;
 		}
 
 		outputs[AUDIO_OUT_L].setVoltage(outL);
 		outputs[AUDIO_OUT_R].setVoltage(outR);
-		outputs[GATE_OUT].setVoltage(gateEnv_);
-		outputs[V_OCT_OUT].setVoltage(pitchVoct_);
+		if (mode == 1 && !inputs[V_OCT_INPUT].isConnected() && (stableChordCount_ > 0 || chordCount_ > 0)) {
+			const float* src = stableChordCount_ > 0 ? stableChordVoct_ : chordVoct_;
+			int srcCount = stableChordCount_ > 0 ? stableChordCount_ : chordCount_;
+			int ch = std::max(1, std::min(srcCount, SG_MAX_CHORD_VOICES));
+			outputs[V_OCT_OUT].setChannels(ch);
+			outputs[GATE_OUT].setChannels(ch);
+			for (int c = 0; c < ch; c++) {
+				outputs[V_OCT_OUT].setVoltage(clampF(src[c], -4.f, 4.f), c);
+				outputs[GATE_OUT].setVoltage(gate ? 10.f : 0.f, c);
+			}
+		} else {
+			outputs[V_OCT_OUT].setChannels(1);
+			outputs[GATE_OUT].setChannels(1);
+			outputs[V_OCT_OUT].setVoltage(pitchVoct_);
+			outputs[GATE_OUT].setVoltage(gate ? 10.f : 0.f);
+		}
+
+		// Keep cached transport states in sync with params changed by triggers,
+		// auto-stop, or the buttons.
+		wasRec_ = paramOn(REC_PARAM);
+		wasPlay_ = paramOn(PLAY_PARAM);
 	}
 
 	json_t* dataToJson() override {
+		std::lock_guard<std::recursive_mutex> lock(mutex_);
 		json_t* rootJ = json_object();
-		if (!samples_.empty()) {
-			json_t* samplesJ = json_array();
-			for (float v : samples_)
-				json_array_append_new(samplesJ, json_real(v));
-			json_object_set_new(rootJ, "samples", samplesJ);
-			json_object_set_new(rootJ, "frames", json_real(sampleFrames_));
-		}
+		// Only the path is persisted. Embedding every audio frame made patches
+		// enormous; recorded samples intentionally do not survive a reload yet.
+		if (!samplePath_.empty())
+			json_object_set_new(rootJ, "samplePath", json_string(samplePath_.c_str()));
+		json_object_set_new(rootJ, "clockMode", json_integer(clockMode_));
+		json_object_set_new(rootJ, "clockSyncBeats", json_integer(clockSyncBeats_));
+		json_object_set_new(rootJ, "clockPpqn", json_integer(clockPpqn_));
+		json_object_set_new(rootJ, "stretchMode", json_integer(stretchMode_));
+		json_object_set_new(rootJ, "gateDuration", json_real(gateDuration_));
+		json_object_set_new(rootJ, "chordVoices", json_integer(chordVoices_));
 		return rootJ;
 	}
 
 	void dataFromJson(json_t* rootJ) override {
+		json_t* clockModeJ = json_object_get(rootJ, "clockMode");
+		if (clockModeJ) {
+			int v = (int)json_integer_value(clockModeJ);
+			clockMode_ = v < 0 ? 0 : (v > 2 ? 2 : v);
+		}
+		json_t* syncBeatsJ = json_object_get(rootJ, "clockSyncBeats");
+		if (syncBeatsJ) {
+			int v = (int)json_integer_value(syncBeatsJ);
+			if (v == 1 || v == 2 || v == 4 || v == 8 || v == 16 || v == 32 || v == 64)
+				clockSyncBeats_ = v;
+		}
+		json_t* ppqnJ = json_object_get(rootJ, "clockPpqn");
+		if (ppqnJ) {
+			int v = (int)json_integer_value(ppqnJ);
+			if (v == 1 || v == 2 || v == 4 || v == 8 || v == 24)
+				clockPpqn_ = v;
+		}
+		json_t* stretchModeJ = json_object_get(rootJ, "stretchMode");
+		if (stretchModeJ) {
+			int v = (int)json_integer_value(stretchModeJ);
+			// The phase vocoder is not exposed while its output is still
+			// unvalidated; never restore a patch into that engine.
+			stretchMode_ = (v == SGStretcher::WSOLA) ? SGStretcher::WSOLA : SGStretcher::TAPE;
+		}
+		json_t* gateDurationJ = json_object_get(rootJ, "gateDuration");
+		if (gateDurationJ) {
+			float v = (float)json_number_value(gateDurationJ);
+			if (v <= 0.f)
+				gateDuration_ = 0.f;
+			else
+				gateDuration_ = clampF(v, 0.001f, 10.f);
+		}
+		json_t* chordVoicesJ = json_object_get(rootJ, "chordVoices");
+		if (chordVoicesJ) {
+			int v = (int)json_integer_value(chordVoicesJ);
+			chordVoices_ = std::max(1, std::min(v, SG_MAX_CHORD_VOICES));
+		}
+		json_t* pathJ = json_object_get(rootJ, "samplePath");
+		if (pathJ) {
+			const char* p = json_string_value(pathJ);
+			if (p && *p)
+				loadWav(p, false);
+		}
 		json_t* samplesJ = json_object_get(rootJ, "samples");
-		json_t* framesJ = json_object_get(rootJ, "frames");
 		if (samplesJ && json_array_size(samplesJ) > 0) {
+			std::lock_guard<std::recursive_mutex> lock(mutex_);
 			size_t n = json_array_size(samplesJ);
 			samples_.resize(n);
 			for (size_t i = 0; i < n; i++) {
 				json_t* v = json_array_get(samplesJ, i);
 				samples_[i] = v ? json_real_value(v) : 0.f;
 			}
+			json_t* framesJ = json_object_get(rootJ, "frames");
+			json_t* rateJ = json_object_get(rootJ, "sampleRate");
+			json_t* nameJ = json_object_get(rootJ, "name");
 			sampleFrames_ = framesJ ? json_real_value(framesJ) : n / 2.f;
+			wavSampleRate_ = rateJ ? json_real_value(rateJ) : 48000.f;
+			const char* name = nameJ ? json_string_value(nameJ) : NULL;
+			sampleName_ = name ? name : "Embedded sample";
+			samplePath_.clear();
 			pos_ = 0.0;
 			playing_ = false;
-			gateEnv_ = 0.f;
+			recording_ = false;
+			resetPitchTracking();
+			resetConverter();
 		}
 	}
+
 };
 
-// Direct-draw text label (same approach as BY).
-struct SampleGateTextLabel : Widget {
-	std::string text;
-	float fontSize;
-	NVGcolor color;
-	SampleGateTextLabel(std::string t, float fs, NVGcolor c) : text(t), fontSize(fs), color(c) {}
-	void draw(const DrawArgs& args) override {
-		if (!APP->window->uiFont) return;
-		nvgFontFaceId(args.vg, APP->window->uiFont->handle);
-		nvgFontSize(args.vg, fontSize);
-		nvgTextAlign(args.vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
-		nvgFillColor(args.vg, color);
-		nvgText(args.vg, 0, 0, text.c_str(), NULL);
-	}
-};
+// Round toggle button with a colored ring that lights up when active.
+struct SampleGateButton : app::Switch {
+	NVGcolor ringColor = nvgRGB(0xcc, 0x33, 0x33);
 
-// Waveform/playing-position display drawn from the loaded sample.
-struct SampleGateDisplay : Widget {
-	SampleGate* module_;
-	SampleGateDisplay(SampleGate* m) : module_(m) {
-		box.size = Vec(80.f, 35.f);
+	SampleGateButton() {
+		box.size = Vec(24.f, 24.f);
+		momentary = false;
 	}
+
 	void draw(const DrawArgs& args) override {
 		NVGcontext* vg = args.vg;
+		bool on = getParamQuantity() && getParamQuantity()->getValue() > 0.5f;
+		float cx = box.size.x * 0.5f;
+		float cy = box.size.y * 0.5f;
+
+		// Soft glow when active.
+		if (on) {
+			nvgBeginPath(vg);
+			nvgCircle(vg, cx, cy, 13.5f);
+			nvgFillColor(vg, nvgRGBAf(ringColor.r, ringColor.g, ringColor.b, 0.16f));
+			nvgFill(vg);
+		}
+
+		// Colored ring (dim when off, bright when on).
 		nvgBeginPath(vg);
-		nvgRect(vg, 0, 0, box.size.x, box.size.y);
-		nvgFillColor(vg, nvgRGBA(0x0f, 0x11, 0x18, 0xff));
+		nvgCircle(vg, cx, cy, 11.2f);
+		nvgFillColor(vg, nvgRGBAf(ringColor.r, ringColor.g, ringColor.b, on ? 1.f : 0.42f));
 		nvgFill(vg);
-		nvgStrokeColor(vg, nvgRGBA(0x3a, 0x3a, 0x4a, 0xff));
-		nvgStrokeWidth(vg, 1.f);
-		nvgStroke(vg);
 
-		SampleGate* m = module_;
-		if (!m || m->samples_.empty()) {
-			if (APP->window->uiFont) {
-				nvgFontFaceId(vg, APP->window->uiFont->handle);
-				nvgFontSize(vg, 9);
-				nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
-				nvgFillColor(vg, nvgRGB(0x9a, 0x9a, 0xa8));
-				nvgText(vg, box.size.x / 2, box.size.y / 2, "Load WAV", NULL);
-			}
-			return;
-		}
-
-		int frames = m->sampleFrames_ > 0.f ? (int)m->sampleFrames_ : (int)(m->samples_.size() / 2);
-		float margin = 8.f;
-		float width = box.size.x - margin * 2.f;
-		float height = box.size.y - margin * 2.f;
+		// Metal bezel.
 		nvgBeginPath(vg);
-		for (int i = 0; i < (int)width; i++) {
-			int idx = frames > 0 ? (int)((float)i / width * frames) : 0;
-			idx = std::min(frames - 1, std::max(0, idx));
-			float v = 0.5f * (m->samples_[idx * 2] + m->samples_[idx * 2 + 1]);
-			if (v > 1.f) v = 1.f;
-			if (v < -1.f) v = -1.f;
-			float y = margin + height / 2.f - v * height / 2.2f;
-			if (i == 0) nvgMoveTo(vg, margin, y);
-			else nvgLineTo(vg, margin + i, y);
+		nvgCircle(vg, cx, cy, 8.6f);
+		nvgFillColor(vg, nvgRGB(0x86, 0x86, 0x8e));
+		nvgFill(vg);
+
+		// Dark center.
+		nvgBeginPath(vg);
+		nvgCircle(vg, cx, cy, 6.6f);
+		nvgFillColor(vg, nvgRGB(0x3a, 0x3a, 0x44));
+		nvgFill(vg);
+
+		// Small top highlight.
+		nvgBeginPath(vg);
+		nvgCircle(vg, cx, cy - 2.f, 2.4f);
+		nvgFillColor(vg, nvgRGBA(255, 255, 255, on ? 40 : 22));
+		nvgFill(vg);
+	}
+};
+
+// Vertical three-position switch for Melody / Harmony / Groove.
+struct SampleGateModeSwitch : app::Switch {
+	SampleGateModeSwitch() {
+		box.size = Vec(18.f, 34.f);
+		momentary = false;
+	}
+
+	void onButton(const ButtonEvent& e) override {
+		if (e.action == GLFW_PRESS && e.button == GLFW_MOUSE_BUTTON_LEFT) {
+			// Cyclic mode switch: Melody -> Harmony -> Groove -> Melody.
+			int mode = getParamQuantity() ? (int)std::lround(getParamQuantity()->getValue()) : 0;
+			if (mode < 0) mode = 0;
+			if (mode > 2) mode = 2;
+			int next = (mode + 1) % 3;
+			getParamQuantity()->setValue((float)next);
+			e.consume(this);
 		}
-		nvgStrokeColor(vg, nvgRGB(0x7a, 0xb2, 0xd8));
+	}
+
+	void draw(const DrawArgs& args) override {
+		NVGcontext* vg = args.vg;
+		int mode = getParamQuantity() ? (int)std::lround(getParamQuantity()->getValue()) : 0;
+		if (mode < 0) mode = 0;
+		if (mode > 2) mode = 2;
+
+		// Track.
+		nvgBeginPath(vg);
+		nvgRoundedRect(vg, 4.f, 1.f, 10.f, 32.f, 4.f);
+		nvgFillColor(vg, nvgRGB(0x20, 0x20, 0x2c));
+		nvgFill(vg);
+		nvgStrokeColor(vg, nvgRGB(0x8a, 0x76, 0xc0));
 		nvgStrokeWidth(vg, 1.2f);
 		nvgStroke(vg);
 
-		// Playing position line.
-		if (m->playing_) {
-			int frames2 = frames > 0 ? frames : 1;
-			float posPx = margin + (float)std::min(frames - 1, (int)m->pos_) / (float)frames2 * width;
+		// Position ticks.
+		nvgStrokeColor(vg, nvgRGBA(0x9a, 0x9a, 0xa8, 0x80));
+		nvgStrokeWidth(vg, 1.f);
+		for (int i = 0; i < 3; i++) {
+			float y = 8.f + i * 12.f;
 			nvgBeginPath(vg);
-			nvgMoveTo(vg, posPx, margin);
-			nvgLineTo(vg, posPx, margin + height);
-			nvgStrokeColor(vg, nvgRGB(0xff, 0xd1, 0x66));
-			nvgStrokeWidth(vg, 1.f);
+			nvgMoveTo(vg, 6.f, y);
+			nvgLineTo(vg, 12.f, y);
 			nvgStroke(vg);
 		}
+
+		// Handle.
+		float hy = mode * 12.f;
+		nvgBeginPath(vg);
+		nvgRoundedRect(vg, 0.f, hy, 18.f, 10.f, 3.f);
+		nvgFillColor(vg, nvgRGB(0x4a, 0x44, 0x5e));
+		nvgFill(vg);
+		nvgStrokeColor(vg, nvgRGB(0xb6, 0xa6, 0xe0));
+		nvgStrokeWidth(vg, 1.2f);
+		nvgStroke(vg);
+		nvgBeginPath(vg);
+		nvgMoveTo(vg, 4.f, hy + 5.f);
+		nvgLineTo(vg, 14.f, hy + 5.f);
+		nvgStrokeColor(vg, nvgRGB(0xd8, 0xd0, 0xf0));
+		nvgStrokeWidth(vg, 1.f);
+		nvgStroke(vg);
+	}
+};
+
+/** Raster STJ flame badge. The panel is an SVG and the bundled nanoSVG
+ *  ignores <image>, so the PNG is painted by a widget (same approach as
+ *  Balatube and VocalLamma). */
+struct SampleGateLogoWidget : Widget {
+	std::string imagePath;
+
+	void draw(const DrawArgs& args) override {
+		if (imagePath.empty())
+			return;
+		std::shared_ptr<window::Image> image = APP->window->loadImage(imagePath);
+		if (!image || image->handle < 0)
+			return;
+		nvgBeginPath(args.vg);
+		nvgRect(args.vg, 0, 0, box.size.x, box.size.y);
+		NVGpaint paint = nvgImagePattern(args.vg, 0, 0, box.size.x, box.size.y, 0.f, image->handle, 1.f);
+		nvgFillPaint(args.vg, paint);
+		nvgFill(args.vg);
 	}
 };
 
 struct SampleGateWidget : ModuleWidget {
 	SampleGate* module_ = NULL;
-	SampleGateWidget(SampleGate* module) : ModuleWidget() {
+
+	explicit SampleGateWidget(SampleGate* module) : ModuleWidget() {
 		module_ = module;
 		setModule(module);
 		setPanel(APP->window->loadSvg(asset::plugin(pluginInstance, "res/SampleGate.svg")));
-		box.size = Vec(270.f, 400.f);
+		box.size = Vec(270.f, 380.f);
 
-		// BY-like 18HP layout: taller panel, inputs/outputs shifted down a full row.
-		// Row 1 (y=30): 4 inputs and 2 outputs.
-		addInput(createInputCentered<PJ301MPort>(Vec(30, 30), module, SampleGate::AUDIO_L_INPUT));
-		addInput(createInputCentered<PJ301MPort>(Vec(60, 30), module, SampleGate::AUDIO_R_INPUT));
-		addInput(createInputCentered<PJ301MPort>(Vec(90, 30), module, SampleGate::CLOCK_INPUT));
-		addInput(createInputCentered<PJ301MPort>(Vec(120, 30), module, SampleGate::RESET_INPUT));
-		addOutput(createOutputCentered<PJ301MPort>(Vec(150, 30), module, SampleGate::AUDIO_OUT_L));
-		addOutput(createOutputCentered<PJ301MPort>(Vec(180, 30), module, SampleGate::AUDIO_OUT_R));
+		// Top row: audio in L/R, clock, reset, audio out L/R.
+		addInput(createInputCentered<PJ301MPort>(Vec(32, 42), module, SampleGate::AUDIO_L_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(70, 42), module, SampleGate::AUDIO_R_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(117, 42), module, SampleGate::CLOCK_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(155, 42), module, SampleGate::RESET_INPUT));
+		addOutput(createOutputCentered<PJ301MPort>(Vec(201, 42), module, SampleGate::AUDIO_OUT_L));
+		addOutput(createOutputCentered<PJ301MPort>(Vec(238, 42), module, SampleGate::AUDIO_OUT_R));
 
-		// Row 2 (y=90): V/Oct and Gate/Trigger outputs, leaving separation from bottom line.
-		addInput(createInputCentered<PJ301MPort>(Vec(30, 90), module, SampleGate::V_OCT_INPUT));
-		addOutput(createOutputCentered<PJ301MPort>(Vec(60, 90), module, SampleGate::V_OCT_OUT));
-		addInput(createInputCentered<PJ301MPort>(Vec(90, 90), module, SampleGate::GATE_TRIG_INPUT));
-		addOutput(createOutputCentered<PJ301MPort>(Vec(120, 90), module, SampleGate::GATE_OUT));
+		auto addToggle = [&](Vec pos, int paramId, NVGcolor color) {
+			SampleGateButton* b = createParamCentered<SampleGateButton>(pos, module, paramId);
+			b->ringColor = color;
+			addParam(b);
+		};
 
-		// Controls below display (row y=350, bottom BY-like area).
-		addParam(createParamCentered<RoundBlackKnob>(Vec(40, 350), module, SampleGate::LENGTH_PARAM));
-		addParam(createParamCentered<RoundBlackKnob>(Vec(90, 350), module, SampleGate::LOOP_PARAM));
-		addParam(createParamCentered<RoundBlackKnob>(Vec(140, 350), module, SampleGate::FREEZE_PARAM));
+		// Transport: three toggles with their trigger inputs underneath.
+		addToggle(Vec(33, 209), SampleGate::REC_PARAM, nvgRGB(0xd2, 0x3a, 0x3a));
+		addToggle(Vec(69, 209), SampleGate::PLAY_PARAM, nvgRGB(0x4a, 0x90, 0xd9));
+		addToggle(Vec(105, 209), SampleGate::LOOP_PARAM, nvgRGB(0xe0, 0xa6, 0x3a));
+		addInput(createInputCentered<PJ301MPort>(Vec(33, 240), module, SampleGate::REC_TRIG_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(69, 240), module, SampleGate::PLAY_TRIG_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(105, 240), module, SampleGate::LOOP_TRIG_INPUT));
+
+		// Start/end and freeze.
+		addParam(createParamCentered<RoundLargeBlackKnob>(Vec(148, 209), module, SampleGate::START_PARAM));
+		addParam(createParamCentered<RoundLargeBlackKnob>(Vec(186, 209), module, SampleGate::END_PARAM));
+		addToggle(Vec(225, 209), SampleGate::FREEZE_PARAM, nvgRGB(0x46, 0xc8, 0xd9));
+
+		// Gate/CV converter section.
+		addParam(createParamCentered<SampleGateModeSwitch>(Vec(30, 295), module, SampleGate::MODE_PARAM));
+		addParam(createParamCentered<RoundLargeBlackKnob>(Vec(195, 294), module, SampleGate::SH_PARAM));
+		addParam(createParamCentered<RoundLargeBlackKnob>(Vec(235, 294), module, SampleGate::PROB_PARAM));
+
+		// Bottom I/O: GATE and V/OCT in (left), V/OCT and GATE out (right).
+		addInput(createInputCentered<PJ301MPort>(Vec(34, 345), module, SampleGate::GATE_TRIG_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(72, 345), module, SampleGate::V_OCT_INPUT));
+		addOutput(createOutputCentered<PJ301MPort>(Vec(198, 345), module, SampleGate::V_OCT_OUT));
+		addOutput(createOutputCentered<PJ301MPort>(Vec(235, 345), module, SampleGate::GATE_OUT));
+
+		// STJ flame badge in the middle of the bottom row.
+		SampleGateLogoWidget* logo = new SampleGateLogoWidget;
+		logo->imagePath = asset::plugin(pluginInstance, "res/Logo.png");
+		Vec logoSize = Vec(44.f, 44.f);
+		logo->box.size = logoSize;
+		logo->box.pos = Vec(134.f, 345.f).minus(logoSize.div(2));
+		addChild(logo);
 	}
 
 	void draw(const DrawArgs& args) override {
 		ModuleWidget::draw(args);
 		NVGcontext* vg = args.vg;
 
-		auto drawText = [&](float x, float y, const char* text, NVGcolor color, float fs = 8.f) {
+		auto text = [&](float x, float y, const char* s, NVGcolor color, float fs = 7.f) {
 			if (!APP->window->uiFont) return;
 			nvgFontFaceId(vg, APP->window->uiFont->handle);
 			nvgFontSize(vg, fs);
 			nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
 			nvgFillColor(vg, color);
-			nvgText(vg, x, y, text, NULL);
+			nvgText(vg, x, y, s, NULL);
+		};
+		auto textLeft = [&](float x, float y, const char* s, NVGcolor color, float fs = 7.f) {
+			if (!APP->window->uiFont) return;
+			nvgFontFaceId(vg, APP->window->uiFont->handle);
+			nvgFontSize(vg, fs);
+			nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+			nvgFillColor(vg, color);
+			nvgText(vg, x, y, s, NULL);
 		};
 
-		// Title with underline, BY-like top area.
-		drawText(135, 10, "SampleGate", nvgRGB(0xe8, 0xb3, 0x4a), 10.f);
+		NVGcolor gold = nvgRGB(0xe8, 0xb3, 0x4a);
+		NVGcolor light = nvgRGB(0xdf, 0xdf, 0xe9);
+		NVGcolor dim = nvgRGB(0x9a, 0x9a, 0xa8);
+
+		// Title.
+		text(135.f, 11.f, "SampleGate", gold, 10.f);
 		nvgBeginPath(vg);
-		nvgRect(vg, 110, 14, 50, 2);
-		nvgFillColor(vg, nvgRGB(0xe8, 0xb3, 0x4a));
+		nvgRect(vg, 108.f, 15.f, 54.f, 2.f);
+		nvgFillColor(vg, gold);
 		nvgFill(vg);
 
-		// Port labels row 1 (y=42).
-		drawText(30, 42, "Audio L In", nvgRGB(0xdf, 0xdf, 0xe9));
-		drawText(60, 42, "Audio R In", nvgRGB(0xdf, 0xdf, 0xe9));
-		drawText(90, 42, "Clock", nvgRGB(0xdf, 0xdf, 0xe9));
-		drawText(120, 42, "Reset", nvgRGB(0xdf, 0xdf, 0xe9));
-		drawText(150, 42, "Audio L Out", nvgRGB(0xdf, 0xdf, 0xe9));
-		drawText(180, 42, "Audio R Out", nvgRGB(0xdf, 0xdf, 0xe9));
+		// Top row labels.
+		text(32, 62, "IN L", dim, 7.f);
+		text(70, 62, "IN R", dim, 7.f);
+		text(117, 62, "CLOCK", dim, 7.f);
+		text(155, 62, "RESET", dim, 7.f);
+		text(201, 62, "OUT L", dim, 7.f);
+		text(238, 62, "OUT R", dim, 7.f);
 
-		// Port labels row 2 (y=102).
-		drawText(30, 102, "V/Oct In", nvgRGB(0xdf, 0xdf, 0xe9));
-		drawText(60, 102, "V/Oct Out", nvgRGB(0xdf, 0xdf, 0xe9));
-		drawText(90, 102, "Gate/Trig In", nvgRGB(0xdf, 0xdf, 0xe9));
-		drawText(120, 102, "Gate Out", nvgRGB(0xdf, 0xdf, 0xe9));
+		// Red rings around output jacks (drawn over the port edge).
+		auto outRing = [&](float x, float y) {
+			nvgBeginPath(vg);
+			nvgCircle(vg, x, y, 13.2f);
+			nvgStrokeColor(vg, nvgRGB(0xc8, 0x32, 0x32));
+			nvgStrokeWidth(vg, 2.2f);
+			nvgStroke(vg);
+		};
+		outRing(201, 42);
+		outRing(238, 42);
+		outRing(198, 345);
+		outRing(235, 345);
 
-		// Display panel, wide and tall, well separated.
+		// Display panel.
+		float dx = 11.f, dy = 72.f, dw = 248.f, dh = 106.f;
 		nvgBeginPath(vg);
-		nvgRect(vg, 10, 125, 250, 170);
+		nvgRoundedRect(vg, dx, dy, dw, dh, 3.f);
 		nvgFillColor(vg, nvgRGBA(0x0f, 0x11, 0x18, 0xff));
 		nvgFill(vg);
 		nvgStrokeColor(vg, nvgRGB(0x3a, 0x3a, 0x4a));
-		nvgStrokeWidth(vg, 1);
+		nvgStrokeWidth(vg, 1.f);
 		nvgStroke(vg);
+
+		auto fittedText = [&](float x, float y, const char* s, NVGcolor color, float fs, float maxWidth) {
+			if (!APP->window->uiFont) return;
+			nvgFontFaceId(vg, APP->window->uiFont->handle);
+			nvgFontSize(vg, fs);
+			nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
+			float b[4];
+			nvgTextBounds(vg, x, y, s, NULL, b);
+			float tw = b[2] - b[0];
+			if (tw > maxWidth && tw > 0.f) {
+				fs *= maxWidth / tw;
+				nvgFontSize(vg, fs);
+			}
+			nvgFillColor(vg, color);
+			nvgText(vg, x, y, s, NULL);
+		};
+		auto textRight = [&](float x, float y, const char* s, NVGcolor color, float fs = 7.f) {
+			if (!APP->window->uiFont) return;
+			nvgFontFaceId(vg, APP->window->uiFont->handle);
+			nvgFontSize(vg, fs);
+			nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_MIDDLE);
+			nvgFillColor(vg, color);
+			nvgText(vg, x, y, s, NULL);
+		};
 
 		SampleGate* m = module_;
-		if (!m || m->samples_.empty()) {
-			drawText(135, 160, "No sample loaded", nvgRGB(0x9a, 0x9a, 0xa8));
-			return;
+		int nSamples = 0, frames = 0;
+		bool sampleOk = false, recording = false, playing = false;
+		bool clockConnected = false, clockActive = false;
+		float clockBpm = 0.f, clockPulse = 0.f, clockSyncRatio = 1.f;
+		int clockMode = 0, clockSyncBeats = 4;
+		double playPos = 0.0;
+		std::string sampleName;
+		const int wavePoints = 232;
+		float waveMin[232] = {};
+		float waveMax[232] = {};
+		float x0 = dx + 8.f, x1 = dx + dw - 8.f;
+		float y0 = dy + 27.f, y1 = dy + dh - 8.f;
+		float w = x1 - x0, h = y1 - y0, cy = (y0 + y1) * 0.5f;
+		float markerTop = dy + 5.f, markerBottom = dy + dh - 5.f;
+
+		if (m) {
+			std::lock_guard<std::recursive_mutex> lock(m->mutex_);
+			nSamples = (int)m->samples_.size();
+			frames = m->frames();
+			if (frames * 2 > nSamples)
+				frames = nSamples / 2;
+			sampleOk = nSamples >= 2 && frames > 0;
+			recording = m->recording_;
+			playing = m->playing_;
+			playPos = m->pos_;
+			sampleName = m->sampleName_;
+			clockConnected = m->inputs[SampleGate::CLOCK_INPUT].isConnected();
+			clockActive = m->clockActive_;
+			clockBpm = m->clockBpm_;
+			clockPulse = m->clockPulse_;
+			clockMode = m->clockMode_;
+			clockSyncBeats = m->clockSyncBeats_;
+			clockSyncRatio = m->clockSyncRatio();
+			if (sampleOk) {
+				// Min/max envelope: sampling a few points per pixel column keeps
+				// the overview stable for long or high-frequency samples without
+				// scanning hundreds of thousands of frames every UI frame.
+				const int pointsPerColumn = 16;
+				for (int i = 0; i < wavePoints; i++) {
+					int a = (int)((int64_t)i * frames / wavePoints);
+					int b = (int)((int64_t)(i + 1) * frames / wavePoints);
+					if (a >= frames) a = frames - 1;
+					if (b <= a) b = a + 1;
+					if (b > frames) b = frames;
+					float mn = 1.f, mx = -1.f;
+					for (int k = 0; k < pointsPerColumn; k++) {
+						int idx = a + (int)((int64_t)(b - a) * k / pointsPerColumn);
+						if (idx < 0) idx = 0;
+						if (idx >= frames) idx = frames - 1;
+						int si = idx * 2;
+						if (si + 1 >= nSamples)
+							break;
+						float v = 0.5f * (m->samples_[si] + m->samples_[si + 1]);
+						v = clamp(v, -1.f, 1.f);
+						if (v < mn) mn = v;
+						if (v > mx) mx = v;
+					}
+					if (mn > mx)
+						mn = mx = 0.f;
+					waveMin[i] = mn;
+					waveMax[i] = mx;
+				}
+			}
 		}
 
-		drawText(135, 155, m->sampleName_.c_str(), nvgRGB(0xdf, 0xdf, 0xe9), 7.f);
-
-		int frames = m->sampleFrames_ > 0.f ? (int)m->sampleFrames_ : (int)(m->samples_.size() / 2);
-		float margin = 8.f;
-		float width = 250 - margin * 2.f;
-		float height = 170 - margin * 2.f;
-		nvgBeginPath(vg);
-		for (int i = 0; i < (int)width; i++) {
-			int idx = frames > 0 ? (int)((float)i / width * frames) : 0;
-			idx = std::min(frames - 1, std::max(0, idx));
-			float v = 0.5f * (m->samples_[idx * 2] + m->samples_[idx * 2 + 1]);
-			if (v > 1.f) v = 1.f;
-			if (v < -1.f) v = -1.f;
-			float y = 125 + margin + height / 2.f - v * height / 2.2f;
-			if (i == 0) nvgMoveTo(vg, 10 + margin, y);
-			else nvgLineTo(vg, 10 + margin + i, y);
-		}
-		nvgStrokeColor(vg, nvgRGB(0x7a, 0xb2, 0xd8));
-		nvgStrokeWidth(vg, 1.2f);
-		nvgStroke(vg);
-		if (m->playing_) {
-			int frames2 = frames > 0 ? frames : 1;
-			float posPx = 10 + margin + (float)std::min(frames - 1, (int)m->pos_) / (float)frames2 * width;
+		nvgSave(vg);
+		nvgScissor(vg, dx, dy, dw, dh);
+		if (!sampleOk) {
+			text(135, dy + dh * 0.5f - 6.f, "No sample loaded", dim, 8.f);
+			text(135, dy + dh * 0.5f + 10.f, "Drop a WAV file here", nvgRGB(0x70, 0x70, 0x80), 7.f);
+		} else {
+			// Center line.
 			nvgBeginPath(vg);
-			nvgMoveTo(vg, posPx, 125 + margin);
-			nvgLineTo(vg, posPx, 125 + margin + height);
-			nvgStrokeColor(vg, nvgRGB(0xff, 0xd1, 0x66));
+			nvgMoveTo(vg, x0, cy);
+			nvgLineTo(vg, x1, cy);
+			nvgStrokeColor(vg, nvgRGBA(0x60, 0x70, 0x88, 0x55));
 			nvgStrokeWidth(vg, 1.f);
 			nvgStroke(vg);
+
+			// Waveform envelope from the snapshot taken under the module lock.
+			float amp = (h * 0.5f) * 0.92f;
+			nvgBeginPath(vg);
+			for (int i = 0; i < wavePoints; i++) {
+				float x = x0 + (float)i;
+				float top = cy - waveMax[i] * amp;
+				float bottom = cy - waveMin[i] * amp;
+				if (top > bottom) {
+					float t = top;
+					top = bottom;
+					bottom = t;
+				}
+				nvgMoveTo(vg, x, top);
+				nvgLineTo(vg, x, bottom);
+			}
+			nvgStrokeColor(vg, nvgRGBA(0x7a, 0xb2, 0xd8, 0xe0));
+			nvgStrokeWidth(vg, 1.1f);
+			nvgStroke(vg);
+
+			// Start and end marker lines, spanning the display height.
+			float sx = x0 + clamp(m->params[SampleGate::START_PARAM].getValue(), 0.f, 1.f) * w;
+			float ex = x0 + clamp(m->params[SampleGate::END_PARAM].getValue(), 0.f, 1.f) * w;
+			nvgBeginPath(vg);
+			nvgMoveTo(vg, sx, markerTop);
+			nvgLineTo(vg, sx, markerBottom);
+			nvgStrokeColor(vg, gold);
+			nvgStrokeWidth(vg, 1.4f);
+			nvgStroke(vg);
+			nvgBeginPath(vg);
+			nvgMoveTo(vg, ex, markerTop);
+			nvgLineTo(vg, ex, markerBottom);
+			nvgStrokeColor(vg, nvgRGB(0xe0, 0x70, 0x40));
+			nvgStrokeWidth(vg, 1.4f);
+			nvgStroke(vg);
+
+			// Playhead.
+			if (playing) {
+				float pxpos = x0 + (float)(playPos / (double)frames) * w;
+				if (pxpos < x0) pxpos = x0;
+				if (pxpos > x1) pxpos = x1;
+				nvgBeginPath(vg);
+				nvgMoveTo(vg, pxpos, markerTop);
+				nvgLineTo(vg, pxpos, markerBottom);
+				nvgStrokeColor(vg, nvgRGB(0xff, 0xe0, 0x80));
+				nvgStrokeWidth(vg, 1.f);
+				nvgStroke(vg);
+			}
+
+			// Filename is painted last so the marker lines never hide it.
+			float nameY = clockConnected ? dy + 20.f : dy + 14.f;
+			fittedText(135, nameY, sampleName.c_str(), light, 7.f, dw - 18.f);
 		}
+		if (clockConnected) {
+			std::string left;
+			std::string length = sgSyncLengthName(clockSyncBeats);
+			if (clockMode == 0) {
+				// When the clock stops, the last tempo is held so the loop does
+				// not jump in pitch; the dim BPM indicates the clock is idle.
+				if (clockBpm > 0.f && !clockActive)
+					left = "HOLD " + length;
+				else
+					left = "SYNC " + length;
+			}
+			else if (clockMode == 1)
+				left = "RETRIG";
+			else
+				left = "IGNORE";
+			std::string right = clockBpm > 0.f ? string::f("%.1f BPM", clockBpm) : "CLK --";
+			if (clockMode == 0 && clockBpm > 0.f && fabsf(clockSyncRatio - 1.f) > 0.005f)
+				right += string::f("  %.2fx", clockSyncRatio);
+			if (clockMode == 0 && m->stretchMode_ != SGStretcher::TAPE)
+				left += (m->stretchMode_ == SGStretcher::WSOLA) ? " [WSOLA]" : " [PV]";
+			NVGcolor clockColor = clockPulse > 0.f ? gold : (clockActive ? light : dim);
+			textLeft(dx + 8.f, dy + 9.f, left.c_str(), clockColor, 6.5f);
+			textRight(dx + dw - 8.f, dy + 9.f, right.c_str(), clockColor, 6.5f);
+		}
+		nvgRestore(vg);
+
+		if (recording) {
+			nvgBeginPath(vg);
+			nvgRoundedRect(vg, dx, dy, dw, dh, 3.f);
+			nvgStrokeColor(vg, nvgRGB(0xe0, 0x3a, 0x3a));
+			nvgStrokeWidth(vg, 2.f);
+			nvgStroke(vg);
+			nvgBeginPath(vg);
+			nvgCircle(vg, dx + 10.f, dy + 10.f, 3.f);
+			nvgFillColor(vg, nvgRGB(0xff, 0x40, 0x40));
+			nvgFill(vg);
+		}
+
+		// Transport labels.
+		text(33, 186, "REC", light, 7.f);
+		text(69, 186, "PLAY", light, 7.f);
+		text(105, 186, "LOOP", light, 7.f);
+		text(148, 186, "START", light, 7.f);
+		text(186, 186, "END", light, 7.f);
+		text(225, 186, "FREEZE", light, 7.f);
+
+		// Separator and converter label.
+		text(135, 264, "GATE/CV CONVERTER", gold, 7.f);
+		nvgBeginPath(vg);
+		nvgRect(vg, 18.f, 272.f, 235.f, 1.f);
+		nvgFillColor(vg, gold);
+		nvgFill(vg);
+
+		// Converter labels.
+		textLeft(44, 281, "MELODY", dim, 7.f);
+		textLeft(44, 295, "HARMONY", dim, 7.f);
+		textLeft(44, 309, "GROOVE", dim, 7.f);
+		text(195, 316, "S&H", dim, 7.f);
+		text(235, 316, "PROB", dim, 7.f);
+		text(53, 329, "IN", nvgRGB(0x70, 0x70, 0x80), 6.5f);
+		text(216, 329, "OUT", nvgRGB(0x70, 0x70, 0x80), 6.5f);
+
+		// Bottom jack labels.
+		text(34, 366, "GATE", dim, 7.f);
+		text(72, 366, "V/OCT", dim, 7.f);
+		text(198, 366, "V/OCT", dim, 7.f);
+		text(235, 366, "GATE", dim, 7.f);
+
 	}
 
 	void onPathDrop(const PathDropEvent& e) override {
 		SampleGate* m = module_;
 		if (m && !e.paths.empty()) {
 			for (const std::string& path : e.paths) {
-				if (system::getExtension(path) == ".wav" || system::getExtension(path) == ".WAV") {
+				std::string ext = system::getExtension(path);
+				std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+				if (ext == ".wav") {
 					m->loadWav(path);
 					break;
 				}
@@ -518,19 +1968,179 @@ struct SampleGateWidget : ModuleWidget {
 		}
 	}
 
-	void appendContextMenu(ui::Menu* menu) override {
-		SampleGate* m = module_;
-		menu->addChild(createMenuItem("Load WAV file", m && !m->samples_.empty() ? "loaded" : "",
-			[this]() { if (module_) module_->loadSampleDialog(); }));
-		menu->addChild(createMenuItem("Clear sample", m && !m->samples_.empty() ? "loaded" : "",
-			[this]() { if (module_) module_->clearSample(); }));
+	std::string clockModeText() {
+		if (!module_) return "";
+		if (module_->clockMode_ == 0) return "Tempo sync";
+		if (module_->clockMode_ == 1) return "Retrigger";
+		return "Ignore";
 	}
 
-	SampleGateTextLabel* addLabel(const std::string& text, math::Vec pos, float fontSize, NVGcolor color) {
-		SampleGateTextLabel* label = new SampleGateTextLabel(text, fontSize, color);
-		label->box.pos = pos;
-		addChild(label);
-		return label;
+	std::string syncLengthText() {
+		if (!module_) return "";
+		return sgSyncLengthName(module_->clockSyncBeats_);
+	}
+
+	double regionSeconds() {
+		if (!module_) return 0.0;
+		std::lock_guard<std::recursive_mutex> lock(module_->mutex_);
+		if (module_->wavSampleRate_ <= 0.f) return 0.0;
+		int f = module_->frames();
+		if (f <= 0) return 0.0;
+		int s = module_->startFrame();
+		int e = module_->endFrameClamped();
+		return (double)(e - s) / (double)module_->wavSampleRate_;
+	}
+
+	// Nearest musical length for the current region at the measured tempo.
+	int fittedSyncBeats() {
+		if (!module_) return 0;
+		std::lock_guard<std::recursive_mutex> lock(module_->mutex_);
+		double duration = regionSeconds();
+		float bpm = module_->clockBpm_;
+		if (duration <= 0.0 || bpm <= 0.f) return 0;
+		double beats = duration * (double)bpm / 60.0;
+		const int options[7] = {1, 2, 4, 8, 16, 32, 64};
+		int best = 1;
+		double bestError = 1e9;
+		for (int i = 0; i < 7; i++) {
+			double error = fabs(log(beats / (double)options[i]));
+			if (error < bestError) {
+				bestError = error;
+				best = options[i];
+			}
+		}
+		return best;
+	}
+
+	static std::string syncLengthMenuName(int beats) {
+		if (beats == 1) return "1 beat";
+		if (beats == 2) return "2 beats";
+		if (beats == 4) return "1 bar (4)";
+		if (beats == 8) return "2 bars (8)";
+		if (beats == 16) return "4 bars (16)";
+		if (beats == 32) return "8 bars (32)";
+		return "16 bars (64)";
+	}
+
+	std::string clockPpqnText() {
+		if (!module_) return "";
+		return string::f("%d PPQN", module_->clockPpqn_);
+	}
+
+	std::string stretchModeText() {
+		if (!module_) return "";
+		switch (module_->stretchMode_) {
+			case SGStretcher::TAPE: return "Tape";
+			case SGStretcher::WSOLA: return "Drums";
+			default: return "Tonal";
+		}
+	}
+
+	std::string gateDurationText() {
+		if (!module_) return "";
+		float d = module_->gateDuration_;
+		if (d <= 0.f) return "Envelope";
+		if (d < 1.f) return string::f("%g ms", d * 1000.f);
+		return string::f("%g s", d);
+	}
+
+	void applyStretchMode(int mode) {
+		if (module_) {
+			// PHASE_VOCODER is intentionally disabled in the menu.
+			module_->stretchMode_ = (mode == SGStretcher::WSOLA) ? SGStretcher::WSOLA : SGStretcher::TAPE;
+			module_->stretchNeedsReset_ = true;
+		}
+	}
+
+	void appendContextMenu(ui::Menu* menu) override {
+		SampleGate* m = module_;
+		menu->addChild(createMenuItem("Load WAV file", m && m->hasSample() ? "loaded" : "",
+			[this]() { if (module_) module_->loadSampleDialog(); }));
+		menu->addChild(createMenuItem("Clear sample", m && m->hasSample() ? "loaded" : "",
+			[this]() { if (module_) module_->clearSample(); }));
+
+		menu->addChild(new ui::MenuSeparator);
+		menu->addChild(createMenuLabel("Clock"));
+		if (m) {
+			float detectedBpm = 0.f;
+			{
+				std::lock_guard<std::recursive_mutex> lock(m->mutex_);
+				detectedBpm = m->clockBpm_;
+			}
+			menu->addChild(createMenuLabel(string::f("Detected: %.1f BPM", detectedBpm)));
+			double duration = regionSeconds();
+			if (duration > 0.0)
+				menu->addChild(createMenuLabel(string::f("Region: %.2f s", duration)));
+			int fit = fittedSyncBeats();
+			menu->addChild(createMenuItem("Fit region to clock",
+				fit > 0 ? string::f("%d beats", fit) : "",
+				[=]() { if (fit > 0) m->clockSyncBeats_ = fit; }, fit <= 0));
+			menu->addChild(createSubmenuItem("Clock mode", clockModeText(), [=](ui::Menu* menu) {
+				menu->addChild(createCheckMenuItem("Tempo sync (varispeed)", "",
+					[=]() { return m->clockMode_ == 0; }, [=]() { m->clockMode_ = 0; }));
+				menu->addChild(createCheckMenuItem("Retrigger", "",
+					[=]() { return m->clockMode_ == 1; }, [=]() { m->clockMode_ = 1; }));
+				menu->addChild(createCheckMenuItem("Ignore", "",
+					[=]() { return m->clockMode_ == 2; }, [=]() { m->clockMode_ = 2; }));
+			}));
+			menu->addChild(createSubmenuItem("Sync length", syncLengthText(), [=](ui::Menu* menu) {
+				const int beats[7] = {1, 2, 4, 8, 16, 32, 64};
+				float bpm = detectedBpm;
+				for (int i = 0; i < 7; i++) {
+					int b = beats[i];
+					std::string detail;
+					if (bpm > 0.f && duration > 0.0) {
+						double target = (60.0 / (double)bpm) * (double)b;
+						detail = string::f("%.2f s  %.2fx", target, duration / target);
+					}
+					menu->addChild(createCheckMenuItem(syncLengthMenuName(b), detail,
+						[=]() { return m->clockSyncBeats_ == b; }, [=]() { m->clockSyncBeats_ = b; }));
+				}
+			}));
+			menu->addChild(createSubmenuItem("Clock PPQN", clockPpqnText(), [=](ui::Menu* menu) {
+				const int ppqns[5] = {1, 2, 4, 8, 24};
+				for (int i = 0; i < 5; i++) {
+					int p = ppqns[i];
+					menu->addChild(createCheckMenuItem(string::f("%d PPQN", p), "",
+						[=]() { return m->clockPpqn_ == p; }, [=]() { m->clockPpqn_ = p; m->resetClockTracking(); }));
+				}
+			}));
+			menu->addChild(createSubmenuItem("Time stretch", stretchModeText(), [=](ui::Menu* menu) {
+				menu->addChild(createCheckMenuItem("Tape (varispeed)", "",
+					[=]() { return m->stretchMode_ == SGStretcher::TAPE; }, [=]() { applyStretchMode(SGStretcher::TAPE); }));
+				menu->addChild(createCheckMenuItem("Drums (WSOLA)", "",
+					[=]() { return m->stretchMode_ == SGStretcher::WSOLA; }, [=]() { applyStretchMode(SGStretcher::WSOLA); }));
+				menu->addChild(createCheckMenuItem("Tonal (phase vocoder)", "",
+					[=]() { return m->stretchMode_ == SGStretcher::PHASE_VOCODER; }, [=]() { applyStretchMode(SGStretcher::PHASE_VOCODER); }, true, false));
+			}));
+			menu->addChild(createSubmenuItem("Gate duration", gateDurationText(), [=](ui::Menu* menu) {
+				struct GateDurOption { const char* label; float value; };
+				const GateDurOption opts[] = {
+					{"Trigger (12 ms)", 0.012f},
+					{"25 ms", 0.025f},
+					{"50 ms", 0.050f},
+					{"100 ms", 0.100f},
+					{"200 ms", 0.200f},
+					{"500 ms", 0.500f},
+					{"1 s", 1.0f},
+					{"2 s", 2.0f},
+					{"Envelope (Melody)", 0.f},
+				};
+				for (const auto& opt : opts) {
+					float v = opt.value;
+					menu->addChild(createCheckMenuItem(opt.label, "",
+						[=]() { return fabsf(m->gateDuration_ - v) < 0.0005f; },
+						[=]() { m->gateDuration_ = v; }));
+				}
+			}));
+			menu->addChild(createSubmenuItem("Harmony voices", string::f("%d", m->chordVoices_), [=](ui::Menu* menu) {
+				for (int v = 1; v <= SampleGate::SG_MAX_CHORD_VOICES; v++) {
+					menu->addChild(createCheckMenuItem(string::f("%d voice%s", v, v == 1 ? "" : "s"), "",
+						[=]() { return m->chordVoices_ == v; },
+						[=]() { m->chordVoices_ = v; }));
+				}
+			}));
+		}
 	}
 };
 

@@ -14,7 +14,7 @@ Keyboard mapper: 46 assignable keys, momentary/toggle, fader/knob with height & 
 Morphing modal drum: MATERIAL slides from a double leather patch to a plastic patch. 4 voices with a per-channel rotor, stereo out, Exciter for the attack and Harmonics for saturation.
 
 ### SampleGate (`SampleGate`)
-Sampler/player of WAV files: loads WAV, plays it, and outputs audio, gate, and V/Oct. MVP: WAV load, playback, audio/gate/V-Oct outputs, freeze, drag WAV onto the panel.
+18 HP sampler/player and audio-to-CV converter. Records up to 30 seconds or loads a WAV, with start/end markers, one-shot/loop/freeze, V/Oct transpose, and Melody/Harmony/Groove pitch and gate extraction.
 
 ## Build
 

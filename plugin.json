@@ -1,7 +1,7 @@
 {
   "slug": "STJ",
   "name": "STJ",
-  "version": "2.13.3",
+  "version": "2.13.4",
   "license": "GPL-3.0-or-later",
   "brand": "STJ",
   "author": "Santi Jay",
@@ -46,7 +46,7 @@
     {
       "slug": "SampleGate",
       "name": "SampleGate",
-      "description": "SampleGate: loads WAV files and plays them, converting audio to V/Oct and Gate. MVP: WAV load, playback, audio/gate/V-Oct outputs, freeze.",
+      "description": "Sampler/player and audio-to-CV converter: record or load a WAV, set start/end markers, play once or loop, freeze, transpose with V/Oct, and extract pitch and gates with Melody, Harmony, and Groove modes.",
       "tags": [
         "Sampler",
         "Utility",
