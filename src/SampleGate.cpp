@@ -135,6 +135,27 @@ struct SampleGate : Module {
 	float fastEnv_ = 0.f;
 	float slowEnv_ = 0.f;
 	float shValue_ = 0.f;
+
+	// CV template capture/playback.
+	static constexpr int SG_MAX_TEMPLATE_STEPS = 256;
+	static constexpr int SG_TEMPLATE_STEPS_PER_BAR = 16;
+	struct TemplateStep {
+		float pitch = 0.f;
+		bool gate = false;
+		float gateLength = 0.5f;
+	};
+	TemplateStep template_[SG_MAX_TEMPLATE_STEPS];
+	int templateSteps_ = 0;
+	bool templateValid_ = false;
+	bool templateSnapSemitones_ = true;
+
+	float templateCapturePitch_[SG_MAX_TEMPLATE_STEPS] = {};
+	int templateCaptureCount_[SG_MAX_TEMPLATE_STEPS] = {};
+	bool templateCaptureGate_[SG_MAX_TEMPLATE_STEPS] = {};
+
+	double templatePhase_ = 0.0;
+	float templateGateTimer_ = 0.f;
+	bool templatePrevGate_ = false;
 	float grooveCooldown_ = 0.f;
 	float grooveGateTimer_ = 0.f;
 	float retrigGap_ = 0.f;
@@ -308,6 +329,18 @@ struct SampleGate : Module {
 		return e;
 	}
 
+	double regionSeconds() {
+		std::lock_guard<std::recursive_mutex> lock(mutex_);
+		if (wavSampleRate_ <= 0.f)
+			return 0.0;
+		int f = frames();
+		if (f <= 0)
+			return 0.0;
+		int s = startFrame();
+		int e = endFrameClamped();
+		return (double)(e - s) / (double)wavSampleRate_;
+	}
+
 	static float clampF(float x, float lo, float hi) {
 		return x < lo ? lo : (x > hi ? hi : x);
 	}
@@ -336,6 +369,73 @@ struct SampleGate : Module {
 		stableChordCount_ = 0;
 		for (int i = 0; i < SG_MAX_CHORD_VOICES; i++)
 			stableChordVoct_[i] = 0.f;
+	}
+
+	void clearTemplate() {
+		templateValid_ = false;
+		templateSteps_ = 0;
+		templatePhase_ = 0.0;
+		templateGateTimer_ = 0.f;
+		templatePrevGate_ = false;
+		for (int i = 0; i < SG_MAX_TEMPLATE_STEPS; i++) {
+			template_[i] = TemplateStep();
+			templateCapturePitch_[i] = 0.f;
+			templateCaptureCount_[i] = 0;
+			templateCaptureGate_[i] = false;
+		}
+	}
+
+	// Number of steps needed to capture the current START/END region.
+	// With a clock, one bar = 4 beats. Without a clock, assume 120 BPM reference.
+	int computeTemplateSteps() {
+		double seconds = regionSeconds();
+		if (seconds <= 0.0)
+			return 0;
+		int beats = clockSyncBeats_;
+		if (clockMode_ == 0 && clockBpm_ > 0.f && clockActive_)
+			beats = clockSyncBeats_;
+		else
+			beats = (int)std::max(1.0, std::round(seconds * 2.0)); // 120 BPM => 2 beats per second
+		int steps = beats * 4; // 16 steps per bar / 4 steps per beat
+		if (steps < 1) steps = 1;
+		if (steps > SG_MAX_TEMPLATE_STEPS) steps = SG_MAX_TEMPLATE_STEPS;
+		return steps;
+	}
+
+	void resetTemplateCapture() {
+		templateSteps_ = computeTemplateSteps();
+		for (int i = 0; i < templateSteps_; i++) {
+			templateCapturePitch_[i] = 0.f;
+			templateCaptureCount_[i] = 0;
+			templateCaptureGate_[i] = false;
+		}
+	}
+
+	void captureTemplateStep(int step, float pitch, bool gateOn) {
+		if (step < 0 || step >= templateSteps_)
+			return;
+		templateCapturePitch_[step] += pitch;
+		templateCaptureCount_[step]++;
+		templateCaptureGate_[step] = templateCaptureGate_[step] || gateOn;
+	}
+
+	void commitTemplateCapture() {
+		if (templateSteps_ <= 0)
+			return;
+		for (int i = 0; i < templateSteps_; i++) {
+			TemplateStep s;
+			if (templateCaptureCount_[i] > 0)
+				s.pitch = templateCapturePitch_[i] / (float)templateCaptureCount_[i];
+			else
+				s.pitch = 0.f;
+			s.gate = templateCaptureGate_[i];
+			s.gateLength = s.gate ? 0.5f : 0.f;
+			template_[i] = s;
+		}
+		templateValid_ = true;
+		templatePhase_ = 0.0;
+		templateGateTimer_ = 0.f;
+		templatePrevGate_ = false;
 	}
 
 	float random01() {
@@ -1060,6 +1160,16 @@ struct SampleGate : Module {
 		float syncCoeff = 1.f - expf(-dt / 0.020f);
 		syncRate_ += (syncTarget - syncRate_) * syncCoeff;
 
+		bool freeze = paramOn(FREEZE_PARAM);
+		bool freezeJustOn = freeze && !freezeWasOn_;
+		if (freezeJustOn) {
+			resetTemplateCapture();
+			commitTemplateCapture();
+		}
+		if (freezeWasOn_ && !freeze)
+			stretchNeedsReset_ = true;
+		freezeWasOn_ = freeze;
+
 		float outL = 0.f, outR = 0.f;
 		if (recording_) {
 			samples_.push_back(clampF(inL / 5.f, -1.f, 1.f));
@@ -1077,10 +1187,6 @@ struct SampleGate : Module {
 			int s = startFrame();
 			int e = endFrameClamped();
 			bool doLoop = paramOn(LOOP_PARAM);
-			bool freeze = paramOn(FREEZE_PARAM);
-			if (freezeWasOn_ && !freeze)
-				stretchNeedsReset_ = true;
-			freezeWasOn_ = freeze;
 			if (stretchMode_ != 0 && !freeze && f > 0) {
 				// TRANX is a CV-only transpose: it never varispeeds the audio.
 				float pitch = 1.f;
@@ -1130,7 +1236,7 @@ struct SampleGate : Module {
 				frac = clampF(frac, 0.f, 1.f);
 				outL = (samples_[i0 * 2] * (1.f - frac) + samples_[i1 * 2] * frac) * 5.f;
 				outR = (samples_[i0 * 2 + 1] * (1.f - frac) + samples_[i1 * 2 + 1] * frac) * 5.f;
-				if (!paramOn(FREEZE_PARAM)) {
+				if (!freeze) {
 					// TRANX is a CV-only transpose: playback rate follows only
 					// the clock sync, never the transpose input.
 					double rate = (double)wavSampleRate_ / args.sampleRate * (double)syncRate_;
@@ -1157,6 +1263,18 @@ struct SampleGate : Module {
 			setParam(LOOP_PARAM, 0.f);
 		}
 
+		bool gate = false;
+		int mode = (int)std::lround(params[MODE_PARAM].getValue());
+		if (mode < 0) mode = 0;
+		if (mode > 2) mode = 2;
+		if (mode != lastMode_) {
+			lastMode_ = mode;
+			resetConverter();
+		}
+
+		float tranx = clampF(inputs[V_OCT_INPUT].isConnected() ? inputs[V_OCT_INPUT].getVoltage() : 0.f, -1.f, 1.f);
+
+		if (!freeze) {
 		// The converter follows the sample playback while it is sounding,
 		// otherwise it follows the live audio input. This keeps the top audio
 		// input useful both for recording and for live conversion.
@@ -1202,15 +1320,6 @@ struct SampleGate : Module {
 		}
 
 		float prob = clampF(params[PROB_PARAM].getValue(), 0.f, 1.f);
-		int mode = (int)std::lround(params[MODE_PARAM].getValue());
-		if (mode < 0) mode = 0;
-		if (mode > 2) mode = 2;
-		if (mode != lastMode_) {
-			// The cyclic mode switch moved: clear the converter state that
-			// was hanging from the previous mode (gate/envelope/pitch/groove).
-			lastMode_ = mode;
-			resetConverter();
-		}
 		float gateDur = gateDuration_ > 0.f ? gateDuration_ : 0.012f;
 
 		// Sample & hold: capture the SH input on accepted onsets. In Harmony
@@ -1346,35 +1455,81 @@ struct SampleGate : Module {
 			}
 		}
 
-		// TRANX: one CV-only transpose input, summed to the final V/Oct output
-		// (all Harmony voices included). It does not touch audio or playback
-		// rate; the range is +/-1 V.
-		float tranx = clampF(inputs[V_OCT_INPUT].isConnected() ? inputs[V_OCT_INPUT].getVoltage() : 0.f, -1.f, 1.f);
-
 		// S&H: shValue_ is sampled on accepted onsets from the SH input.
 		// It is summed with TRANX; the range is defined by the incoming signal.
 		bool sounding = gate || playing_;
 		float baseVoct = (sounding || pitchTargetSet_) ? pitchTarget_ : 0.f;
 		pitchVoct_ = clampF(baseVoct + tranx + shValue_, -4.f, 4.f);
 
-		outputs[AUDIO_OUT_L].setVoltage(outL);
-		outputs[AUDIO_OUT_R].setVoltage(outR);
-		if (mode == 1 && (stableChordCount_ > 0 || chordCount_ > 0)) {
-			const float* src = stableChordCount_ > 0 ? stableChordVoct_ : chordVoct_;
-			int srcCount = stableChordCount_ > 0 ? stableChordCount_ : chordCount_;
-			int ch = std::max(1, std::min(srcCount, SG_MAX_CHORD_VOICES));
-			outputs[V_OCT_OUT].setChannels(ch);
-			outputs[GATE_OUT].setChannels(ch);
-			for (int c = 0; c < ch; c++) {
-				outputs[V_OCT_OUT].setVoltage(clampF(src[c] + tranx + shValue_, -4.f, 4.f), c);
-				outputs[GATE_OUT].setVoltage(gate ? 10.f : 0.f, c);
+		// Capture the live conversion into the template while the loop plays.
+		if (playing_ && !samples_.empty() && templateSteps_ > 0) {
+			int s = startFrame();
+			int e = endFrameClamped();
+			double loopLen = (double)(e - s);
+			if (loopLen > 0.0) {
+				double phase = std::fmod((pos_ - (double)s) / loopLen, 1.0);
+				if (phase < 0.0) phase += 1.0;
+				int step = (int)(phase * (double)templateSteps_);
+				if (step < 0) step = 0;
+				if (step >= templateSteps_) step = templateSteps_ - 1;
+				captureTemplateStep(step, pitchTarget_, gate);
 			}
-		} else {
-			outputs[V_OCT_OUT].setChannels(1);
-			outputs[GATE_OUT].setChannels(1);
-			outputs[V_OCT_OUT].setVoltage(pitchVoct_);
-			outputs[GATE_OUT].setVoltage(gate ? 10.f : 0.f);
 		}
+	} else {
+		// Template playback: freeze replaces the live converter with the
+		// captured/edited CV template, synced to the loop speed.
+		if (templateValid_ && templateSteps_ > 0 && playing_) {
+			int s = startFrame();
+			int e = endFrameClamped();
+			double loopLen = (double)(e - s);
+			double loopSec = regionSeconds();
+			if (loopLen > 0.0) {
+				double naturalRate = (double)wavSampleRate_ / args.sampleRate;
+				double playRate = naturalRate * (double)syncRate_;
+				templatePhase_ += playRate / loopLen;
+				if (templatePhase_ >= 1.0)
+					templatePhase_ = std::fmod(templatePhase_, 1.0);
+				if (templatePhase_ < 0.0)
+					templatePhase_ = 0.0;
+			}
+			int step = (int)(templatePhase_ * (double)templateSteps_);
+			if (step < 0) step = 0;
+			if (step >= templateSteps_) step = templateSteps_ - 1;
+			const TemplateStep& st = template_[step];
+			if (st.gate && !templatePrevGate_ && inputs[SH_INPUT].isConnected())
+				shValue_ = inputs[SH_INPUT].getVoltage();
+			pitchVoct_ = clampF(st.pitch + tranx + shValue_, -4.f, 4.f);
+			if (st.gate && templateGateTimer_ <= 0.f && loopSec > 0.0)
+				templateGateTimer_ = st.gateLength * (float)(loopSec / (double)templateSteps_);
+			if (templateGateTimer_ > 0.f) {
+				templateGateTimer_ -= args.sampleTime;
+				gate = true;
+			}
+			templatePrevGate_ = st.gate;
+		} else {
+			pitchVoct_ = tranx;
+			gate = false;
+		}
+	}
+
+	outputs[AUDIO_OUT_L].setVoltage(outL);
+	outputs[AUDIO_OUT_R].setVoltage(outR);
+	if (!freeze && mode == 1 && (stableChordCount_ > 0 || chordCount_ > 0)) {
+		const float* src = stableChordCount_ > 0 ? stableChordVoct_ : chordVoct_;
+		int srcCount = stableChordCount_ > 0 ? stableChordCount_ : chordCount_;
+		int ch = std::max(1, std::min(srcCount, SG_MAX_CHORD_VOICES));
+		outputs[V_OCT_OUT].setChannels(ch);
+		outputs[GATE_OUT].setChannels(ch);
+		for (int c = 0; c < ch; c++) {
+			outputs[V_OCT_OUT].setVoltage(clampF(src[c] + tranx + shValue_, -4.f, 4.f), c);
+			outputs[GATE_OUT].setVoltage(gate ? 10.f : 0.f, c);
+		}
+	} else {
+		outputs[V_OCT_OUT].setChannels(1);
+		outputs[GATE_OUT].setChannels(1);
+		outputs[V_OCT_OUT].setVoltage(pitchVoct_);
+		outputs[GATE_OUT].setVoltage(gate ? 10.f : 0.f);
+	}
 
 		// Keep cached transport states in sync with params changed by triggers,
 		// auto-stop, or the buttons.
@@ -1395,6 +1550,18 @@ struct SampleGate : Module {
 		json_object_set_new(rootJ, "stretchMode", json_integer(stretchMode_));
 		json_object_set_new(rootJ, "gateDuration", json_real(gateDuration_));
 		json_object_set_new(rootJ, "chordVoices", json_integer(chordVoices_));
+		json_object_set_new(rootJ, "templateSnapSemitones", json_boolean(templateSnapSemitones_));
+		if (templateValid_ && templateSteps_ > 0) {
+			json_t* arr = json_array();
+			for (int i = 0; i < templateSteps_; i++) {
+				json_t* stepJ = json_object();
+				json_object_set_new(stepJ, "pitch", json_real(template_[i].pitch));
+				json_object_set_new(stepJ, "gate", json_boolean(template_[i].gate));
+				json_object_set_new(stepJ, "gateLength", json_real(template_[i].gateLength));
+				json_array_append_new(arr, stepJ);
+			}
+			json_object_set_new(rootJ, "template", arr);
+		}
 		return rootJ;
 	}
 
@@ -1435,6 +1602,30 @@ struct SampleGate : Module {
 		if (chordVoicesJ) {
 			int v = (int)json_integer_value(chordVoicesJ);
 			chordVoices_ = std::max(1, std::min(v, SG_MAX_CHORD_VOICES));
+		}
+		json_t* snapJ = json_object_get(rootJ, "templateSnapSemitones");
+		if (snapJ)
+			templateSnapSemitones_ = json_boolean_value(snapJ);
+		json_t* templateJ = json_object_get(rootJ, "template");
+		if (templateJ) {
+			int n = (int)json_array_size(templateJ);
+			if (n > 0 && n <= SG_MAX_TEMPLATE_STEPS) {
+				templateSteps_ = n;
+				for (int i = 0; i < n; i++) {
+					json_t* stepJ = json_array_get(templateJ, i);
+					if (!stepJ) continue;
+					json_t* pitchJ = json_object_get(stepJ, "pitch");
+					json_t* gateJ = json_object_get(stepJ, "gate");
+					json_t* gateLenJ = json_object_get(stepJ, "gateLength");
+					template_[i].pitch = pitchJ ? (float)json_real_value(pitchJ) : 0.f;
+					template_[i].gate = gateJ ? json_boolean_value(gateJ) : false;
+					template_[i].gateLength = gateLenJ ? clampF((float)json_real_value(gateLenJ), 0.f, 1.f) : 0.5f;
+				}
+				templateValid_ = true;
+				templatePhase_ = 0.0;
+				templateGateTimer_ = 0.f;
+				templatePrevGate_ = false;
+			}
 		}
 		json_t* pathJ = json_object_get(rootJ, "samplePath");
 		if (pathJ) {
@@ -1581,8 +1772,284 @@ struct SampleGateModeSwitch : app::Switch {
 	}
 };
 
+// CV template editor drawn inside the lower half of the display.
+// Only visible/interactive when FREEZE is on.
+struct SampleGateEditor : Widget {
+	SampleGate* module_ = NULL;
+	int zoomBars_ = 1;
+	int scrollStep_ = 0;
+	int dragStep_ = -1;
+	bool dragGate_ = false;
+	float dragStartY_ = 0.f;
+	float dragStartValue_ = 0.f;
+	bool consumeRelease_ = false;
+
+	explicit SampleGateEditor(SampleGate* m) : module_(m) {
+		box.pos = Vec(11.f, 148.f);
+		box.size = Vec(248.f, 100.f);
+		hide();
+	}
+
+	static float clampF(float x, float lo, float hi) {
+		return x < lo ? lo : (x > hi ? hi : x);
+	}
+
+	int steps() {
+		return module_ ? module_->templateSteps_ : 0;
+	}
+
+	int stepsPerScreen() {
+		int s = steps();
+		if (s <= 0) return 0;
+		int perScreen = zoomBars_ * 16;
+		if (perScreen < 1) perScreen = 1;
+		if (perScreen > s) perScreen = s;
+		return perScreen;
+	}
+
+	void clampScroll() {
+		int s = steps();
+		int perScreen = stepsPerScreen();
+		int maxScroll = std::max(0, s - perScreen);
+		if (scrollStep_ < 0) scrollStep_ = 0;
+		if (scrollStep_ > maxScroll) scrollStep_ = maxScroll;
+	}
+
+	void step() override {
+		if (!module_) return;
+		bool freeze = module_->paramOn(SampleGate::FREEZE_PARAM);
+		if (freeze && !visible)
+			show();
+		else if (!freeze && visible)
+			hide();
+		if (freeze)
+			clampScroll();
+	}
+
+	float pitchToY(float pitch) {
+		float pitchMin = -2.f, pitchMax = 2.f;
+		float t = (pitch - pitchMin) / (pitchMax - pitchMin);
+		return (1.f - t) * (box.size.y - 24.f);
+	}
+
+	float yToPitch(float y) {
+		float pitchMin = -2.f, pitchMax = 2.f;
+		float t = 1.f - y / (box.size.y - 24.f);
+		return pitchMin + t * (pitchMax - pitchMin);
+	}
+
+	bool gateZone(float y) {
+		return y > box.size.y - 24.f;
+	}
+
+	int stepAt(float x) {
+		int perScreen = stepsPerScreen();
+		if (perScreen <= 0) return -1;
+		float margin = 4.f;
+		float w = box.size.x - margin * 2.f;
+		int local = (int)((x - margin) / (w / (float)perScreen));
+		if (local < 0) local = 0;
+		if (local >= perScreen) local = perScreen - 1;
+		return scrollStep_ + local;
+	}
+
+	float stepX(int step) {
+		int perScreen = stepsPerScreen();
+		if (perScreen <= 0) return 0.f;
+		float margin = 4.f;
+		float w = box.size.x - margin * 2.f;
+		int local = step - scrollStep_;
+		return margin + (float)local * (w / (float)perScreen);
+	}
+
+	float stepWidth() {
+		int perScreen = stepsPerScreen();
+		if (perScreen <= 0) return 0.f;
+		float margin = 4.f;
+		return (box.size.x - margin * 2.f) / (float)perScreen;
+	}
+
+	void draw(const DrawArgs& args) override {
+		Widget::draw(args);
+		if (!module_) return;
+		NVGcontext* vg = args.vg;
+		std::lock_guard<std::recursive_mutex> lock(module_->mutex_);
+		int steps = module_->templateSteps_;
+		if (!module_->templateValid_ || steps <= 0) {
+			nvgFillColor(vg, nvgRGB(0x9a, 0x9a, 0xa8));
+			nvgFontSize(vg, 7.f);
+			nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
+			nvgText(vg, box.size.x * 0.5f, box.size.y * 0.4f, "No template captured", NULL);
+			nvgText(vg, box.size.x * 0.5f, box.size.y * 0.6f, "Play and press FREEZE", NULL);
+			return;
+		}
+
+		int perScreen = stepsPerScreen();
+		if (perScreen <= 0) return;
+		float sw = stepWidth();
+		float x0 = stepX(scrollStep_);
+
+		// Background.
+		nvgBeginPath(vg);
+		nvgRect(vg, 0.f, 0.f, box.size.x, box.size.y);
+		nvgFillColor(vg, nvgRGBA(0x0f, 0x11, 0x18, 0xff));
+		nvgFill(vg);
+
+		// Horizontal octave grid lines.
+		nvgStrokeColor(vg, nvgRGBA(0x4a, 0x4a, 0x5e, 0x40));
+		nvgStrokeWidth(vg, 1.f);
+		for (int oct = -2; oct <= 2; oct++) {
+			float y = pitchToY((float)oct);
+			nvgBeginPath(vg);
+			nvgMoveTo(vg, 0.f, y);
+			nvgLineTo(vg, box.size.x, y);
+			nvgStroke(vg);
+		}
+
+		// Vertical step grid.
+		for (int i = 0; i <= perScreen; i++) {
+			float x = x0 + (float)i * sw;
+			nvgBeginPath(vg);
+			nvgMoveTo(vg, x, 0.f);
+			nvgLineTo(vg, x, box.size.y);
+			nvgStroke(vg);
+		}
+
+		// Pitch line.
+		nvgStrokeColor(vg, nvgRGB(0xe8, 0xb3, 0x4a));
+		nvgStrokeWidth(vg, 1.5f);
+		nvgBeginPath(vg);
+		bool first = true;
+		for (int i = scrollStep_; i < scrollStep_ + perScreen && i < steps; i++) {
+			float x = stepX(i) + sw * 0.5f;
+			float y = pitchToY(module_->template_[i].pitch);
+			if (first) { nvgMoveTo(vg, x, y); first = false; }
+			else { nvgLineTo(vg, x, y); }
+		}
+		nvgStroke(vg);
+
+		// Gate bars.
+		for (int i = scrollStep_; i < scrollStep_ + perScreen && i < steps; i++) {
+			const auto& st = module_->template_[i];
+			if (!st.gate) continue;
+			float sx = stepX(i);
+			float gw = sw * st.gateLength;
+			float gy = box.size.y - 22.f;
+			nvgBeginPath(vg);
+			nvgRect(vg, sx + 1.f, gy, gw - 2.f, 18.f);
+			nvgFillColor(vg, nvgRGBA(0x46, 0xc8, 0xd9, 0x75));
+			nvgFill(vg);
+		}
+
+		// Playhead.
+		if (module_->playing_) {
+			double phase = module_->templatePhase_;
+			float stepF = (float)(phase * (double)steps);
+			int step = (int)stepF;
+			if (step >= scrollStep_ && step < scrollStep_ + perScreen) {
+				float frac = stepF - (float)step;
+				float px = stepX(step) + frac * sw;
+				nvgBeginPath(vg);
+				nvgMoveTo(vg, px, 0.f);
+				nvgLineTo(vg, px, box.size.y);
+				nvgStrokeColor(vg, nvgRGBA(0xff, 0xff, 0xff, 0x55));
+				nvgStrokeWidth(vg, 1.f);
+				nvgStroke(vg);
+			}
+		}
+
+		// Snap indicator.
+		nvgFillColor(vg, nvgRGB(0x9a, 0x9a, 0xa8));
+		nvgFontSize(vg, 6.f);
+		nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
+		nvgText(vg, 4.f, 3.f, module_->templateSnapSemitones_ ? "SNAP" : "FREE", NULL);
+	}
+
+	void onButton(const ButtonEvent& e) override {
+		if (!module_ || !visible) return;
+		if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_PRESS) {
+			Vec p = e.pos.minus(box.pos);
+			int step = stepAt(p.x);
+			if (step >= 0 && step < steps()) {
+				dragStep_ = step;
+				dragStartY_ = p.y;
+				consumeRelease_ = false;
+				if (gateZone(p.y)) {
+					dragGate_ = true;
+					dragStartValue_ = module_->template_[step].gateLength;
+					// Immediate toggle if the click is far from the current bar.
+					bool wasGate = module_->template_[step].gate;
+					float sw = stepWidth();
+					float localX = p.x - stepX(step);
+					if (localX > sw * module_->template_[step].gateLength + 3.f || !wasGate) {
+						module_->template_[step].gate = true;
+						module_->template_[step].gateLength = clampF(localX / sw, 0.1f, 1.f);
+						consumeRelease_ = true;
+					}
+				} else {
+					dragGate_ = false;
+					dragStartValue_ = module_->template_[step].pitch;
+				}
+				e.consume(this);
+			}
+		} else if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_RELEASE) {
+			if (dragStep_ >= 0 && !consumeRelease_ && !dragGate_) {
+				// Click without drag toggles gate off/on in pitch zone? No-op for now.
+			}
+			dragStep_ = -1;
+		}
+	}
+
+	void onDragMove(const DragMoveEvent& e) override {
+		if (!module_ || dragStep_ < 0) return;
+		Vec p = APP->scene->rack->getMousePos().minus(getAbsoluteOffset(Vec()));
+		consumeRelease_ = true;
+		if (dragGate_) {
+			float localX = p.x - stepX(dragStep_);
+			float gl = clampF(localX / stepWidth(), 0.f, 1.f);
+			if (gl < 0.05f) {
+				module_->template_[dragStep_].gate = false;
+				module_->template_[dragStep_].gateLength = 0.5f;
+			} else {
+				module_->template_[dragStep_].gate = true;
+				module_->template_[dragStep_].gateLength = gl;
+			}
+		} else {
+			float delta = (dragStartY_ - p.y) / (box.size.y - 24.f) * 4.f;
+			float pitch = dragStartValue_ + delta;
+			bool snap = module_->templateSnapSemitones_;
+			if (snap && !(APP->window->getMods() & RACK_MOD_CTRL))
+				pitch = std::round(pitch * 12.f) / 12.f;
+			module_->template_[dragStep_].pitch = clampF(pitch, -4.f, 4.f);
+		}
+	}
+
+	void onDragEnd(const DragEndEvent& e) override {
+		dragStep_ = -1;
+	}
+
+	void onHoverScroll(const HoverScrollEvent& e) override {
+		if (!module_) return;
+		if (APP->window->getMods() & RACK_MOD_CTRL) {
+			// Zoom: double or halve bars per screen.
+			if (e.scrollDelta.y > 0)
+				zoomBars_ = std::min(16, zoomBars_ * 2);
+			else
+				zoomBars_ = std::max(1, zoomBars_ / 2);
+		} else {
+			int perScreen = stepsPerScreen();
+			int delta = (e.scrollDelta.y > 0) ? -perScreen / 4 : perScreen / 4;
+			if (delta == 0) delta = (e.scrollDelta.y > 0) ? -1 : 1;
+			scrollStep_ += delta;
+			clampScroll();
+		}
+		e.consume(this);
+	}
+};
+
 struct SampleGateWidget : ModuleWidget {
 	SampleGate* module_ = NULL;
+	SampleGateEditor* editor_ = NULL;
 
 	explicit SampleGateWidget(SampleGate* module) : ModuleWidget() {
 		module_ = module;
@@ -1629,6 +2096,10 @@ struct SampleGateWidget : ModuleWidget {
 		addInput(createInputCentered<PJ301MPort>(Vec(160, 342), module, SampleGate::V_OCT_INPUT));
 		addOutput(createOutputCentered<PJ301MPort>(Vec(198, 342), module, SampleGate::V_OCT_OUT));
 		addOutput(createOutputCentered<PJ301MPort>(Vec(235, 342), module, SampleGate::GATE_OUT));
+
+		// CV template editor overlay (shown when FREEZE is on).
+		editor_ = new SampleGateEditor(module);
+		addChild(editor_);
 	}
 
 	void draw(const DrawArgs& args) override {
@@ -1878,6 +2349,8 @@ struct SampleGateWidget : ModuleWidget {
 		}
 		nvgRestore(vg);
 
+		bool freeze = module_ ? module_->paramOn(SampleGate::FREEZE_PARAM) : false;
+
 		// Divider between the waveform overview and the CV template editor.
 		nvgBeginPath(vg);
 		nvgMoveTo(vg, dx + 1.f, waveBottom + 3.f);
@@ -1886,33 +2359,34 @@ struct SampleGateWidget : ModuleWidget {
 		nvgStrokeWidth(vg, 1.f);
 		nvgStroke(vg);
 
-		// CV template editor area. The real editor is added in the next step;
-		// this grid reserves the space and validates the split display.
-		nvgSave(vg);
-		nvgScissor(vg, dx + 1.f, editorTop, dw - 2.f, editorBottom - editorTop);
-		float gx0 = dx + 8.f, gx1 = dx + dw - 8.f;
-		float gy0 = editorTop + 16.f, gy1 = editorBottom - 6.f;
-		nvgStrokeColor(vg, nvgRGBA(0x4a, 0x4a, 0x5e, 0x55));
-		nvgStrokeWidth(vg, 1.f);
-		for (int i = 0; i <= 4; i++) {
-			float y = gy0 + (gy1 - gy0) * (float)i / 4.f;
-			nvgBeginPath(vg);
-			nvgMoveTo(vg, gx0, y);
-			nvgLineTo(vg, gx1, y);
-			nvgStroke(vg);
+		if (!freeze) {
+			// CV template editor placeholder shown when FREEZE is off.
+			nvgSave(vg);
+			nvgScissor(vg, dx + 1.f, editorTop, dw - 2.f, editorBottom - editorTop);
+			float gx0 = dx + 8.f, gx1 = dx + dw - 8.f;
+			float gy0 = editorTop + 16.f, gy1 = editorBottom - 6.f;
+			nvgStrokeColor(vg, nvgRGBA(0x4a, 0x4a, 0x5e, 0x55));
+			nvgStrokeWidth(vg, 1.f);
+			for (int i = 0; i <= 4; i++) {
+				float y = gy0 + (gy1 - gy0) * (float)i / 4.f;
+				nvgBeginPath(vg);
+				nvgMoveTo(vg, gx0, y);
+				nvgLineTo(vg, gx1, y);
+				nvgStroke(vg);
+			}
+			for (int i = 0; i <= 8; i++) {
+				float x = gx0 + (gx1 - gx0) * (float)i / 8.f;
+				nvgBeginPath(vg);
+				nvgMoveTo(vg, x, gy0);
+				nvgLineTo(vg, x, gy1);
+				nvgStroke(vg);
+			}
+			textLeft(dx + 8.f, editorTop + 7.f, "CV TEMPLATE", gold, 6.5f);
+			textRight(dx + dw - 8.f, editorTop + 7.f, "FREEZE TO EDIT", dim, 6.f);
+			text(135.f, (gy0 + gy1) * 0.5f - 4.f, "Freeze to capture", dim, 7.5f);
+			text(135.f, (gy0 + gy1) * 0.5f + 9.f, "the last loop as a CV template", nvgRGB(0x70, 0x70, 0x80), 6.5f);
+			nvgRestore(vg);
 		}
-		for (int i = 0; i <= 8; i++) {
-			float x = gx0 + (gx1 - gx0) * (float)i / 8.f;
-			nvgBeginPath(vg);
-			nvgMoveTo(vg, x, gy0);
-			nvgLineTo(vg, x, gy1);
-			nvgStroke(vg);
-		}
-		textLeft(dx + 8.f, editorTop + 7.f, "CV TEMPLATE", gold, 6.5f);
-		textRight(dx + dw - 8.f, editorTop + 7.f, "FREEZE TO EDIT", dim, 6.f);
-		text(135.f, (gy0 + gy1) * 0.5f - 4.f, "Freeze to capture", dim, 7.5f);
-		text(135.f, (gy0 + gy1) * 0.5f + 9.f, "the last loop as a CV template", nvgRGB(0x70, 0x70, 0x80), 6.5f);
-		nvgRestore(vg);
 
 		if (recording) {
 			nvgBeginPath(vg);
@@ -2136,6 +2610,23 @@ struct SampleGateWidget : ModuleWidget {
 						[=]() { m->chordVoices_ = v; }));
 				}
 			}));
+
+			menu->addChild(new ui::MenuSeparator);
+			menu->addChild(createMenuLabel("CV Template"));
+			menu->addChild(createMenuItem("Capture template", m->templateValid_ ? "captured" : "",
+				[=]() {
+					std::lock_guard<std::recursive_mutex> lock(m->mutex_);
+					m->resetTemplateCapture();
+					m->commitTemplateCapture();
+				}));
+			menu->addChild(createMenuItem("Clear template", "",
+				[=]() {
+					std::lock_guard<std::recursive_mutex> lock(m->mutex_);
+					m->clearTemplate();
+				}));
+			menu->addChild(createCheckMenuItem("Snap pitch to semitones", "",
+				[=]() { return m->templateSnapSemitones_; },
+				[=]() { m->templateSnapSemitones_ = !m->templateSnapSemitones_; }));
 		}
 	}
 };
