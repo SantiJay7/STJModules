@@ -34,13 +34,13 @@ static constexpr float SG_PITCH_DEADBAND = 0.05f;
 // YIN pitch detection: cumulative-mean-normalized difference threshold. Lower
 // is stricter (more confidence required); the fallback accepts a weaker
 // minimum before declaring the frame unpitched.
-static constexpr float SG_PITCH_YIN_THRESHOLD = 0.15f;
-static constexpr float SG_PITCH_YIN_FALLBACK = 0.30f;
+static constexpr float SG_PITCH_YIN_THRESHOLD = 0.12f;
+static constexpr float SG_PITCH_YIN_FALLBACK = 0.25f;
 // A second, independent confidence check: the waveform at the chosen period
 // must actually correlate with itself. Rejects noise that happens to produce a
 // low YIN minimum.
-static constexpr float SG_PITCH_MIN_CORRELATION = 0.30f;
-static constexpr float SG_PITCH_MIN_HZ = 20.f;
+static constexpr float SG_PITCH_MIN_CORRELATION = 0.35f;
+static constexpr float SG_PITCH_MIN_HZ = 60.f;
 static constexpr float SG_PITCH_MAX_HZ = 3000.f;
 
 // Human-readable sync length. 4 beats = 1 bar in 4/4.
@@ -1193,7 +1193,7 @@ struct SampleGate : Module {
 			int s = startFrame();
 			int e = endFrameClamped();
 			bool doLoop = paramOn(LOOP_PARAM);
-			if (stretchMode_ != 0 && !freeze && f > 0) {
+			if (stretchMode_ != 0 && f > 0) {
 				// TRANX is a CV-only transpose: it never varispeeds the audio.
 				float pitch = 1.f;
 				float rateRatio = (float)(wavSampleRate_ / args.sampleRate);
@@ -1242,23 +1242,21 @@ struct SampleGate : Module {
 				frac = clampF(frac, 0.f, 1.f);
 				outL = (samples_[i0 * 2] * (1.f - frac) + samples_[i1 * 2] * frac) * 5.f;
 				outR = (samples_[i0 * 2 + 1] * (1.f - frac) + samples_[i1 * 2 + 1] * frac) * 5.f;
-				if (!freeze) {
-					// TRANX is a CV-only transpose: playback rate follows only
-					// the clock sync, never the transpose input.
-					double rate = (double)wavSampleRate_ / args.sampleRate * (double)syncRate_;
-					if (rate < 0.001) rate = 0.001;
-					if (rate > 64.0) rate = 64.0;
-					pos_ += rate;
-					if (pos_ >= (double)e) {
-						if (doLoop) {
-							double span = (double)(e - s);
-							if (span < 1.0) span = 1.0;
-							pos_ = (double)s + std::fmod(pos_ - (double)s, span);
-						} else {
-							playing_ = false;
-							pos_ = (double)s;
-							setParam(PLAY_PARAM, 0.f);
-						}
+				// TRANX is a CV-only transpose: playback rate follows only
+				// the clock sync, never the transpose input.
+				double rate = (double)wavSampleRate_ / args.sampleRate * (double)syncRate_;
+				if (rate < 0.001) rate = 0.001;
+				if (rate > 64.0) rate = 64.0;
+				pos_ += rate;
+				if (pos_ >= (double)e) {
+					if (doLoop) {
+						double span = (double)(e - s);
+						if (span < 1.0) span = 1.0;
+						pos_ = (double)s + std::fmod(pos_ - (double)s, span);
+					} else {
+						playing_ = false;
+						pos_ = (double)s;
+						setParam(PLAY_PARAM, 0.f);
 					}
 				}
 			}
@@ -1791,6 +1789,7 @@ struct SampleGateEditor : Widget {
 	float dragStartY_ = 0.f;
 	float dragStartValue_ = 0.f;
 	bool consumeRelease_ = false;
+	Vec dragPos_ = Vec(0.f, 0.f);
 
 	explicit SampleGateEditor(SampleGate* m) : module_(m) {
 		box.pos = Vec(11.f, 148.f);
@@ -1995,6 +1994,7 @@ struct SampleGateEditor : Widget {
 		if (!module_ || !visible) return;
 		if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_PRESS) {
 			Vec p = e.pos.minus(box.pos);
+			dragPos_ = p;
 			int step = stepAt(p.x);
 			if (step >= 0 && step < steps()) {
 				dragStep_ = step;
@@ -2028,7 +2028,8 @@ struct SampleGateEditor : Widget {
 
 	void onDragMove(const DragMoveEvent& e) override {
 		if (!module_ || dragStep_ < 0) return;
-		Vec p = APP->scene->rack->getMousePos().minus(getAbsoluteOffset(Vec()));
+		dragPos_ = dragPos_.plus(e.mouseDelta);
+		Vec p = dragPos_;
 		p.x = clampF(p.x, 0.f, box.size.x);
 		p.y = clampF(p.y, 0.f, box.size.y);
 		consumeRelease_ = true;
