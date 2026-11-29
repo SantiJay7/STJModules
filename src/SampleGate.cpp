@@ -1339,7 +1339,6 @@ struct SampleGate : Module {
 		if (mode == 1)
 			est = roundf(est * 12.f) / 12.f;
 
-		bool gate = false;
 		if (mode == 2) {
 			// GROOVE: hold the last detected pitch and emit gates on onsets.
 			if (onset && pitchHistCount_ > 0) {
@@ -1478,7 +1477,10 @@ struct SampleGate : Module {
 				int step = (int)(phase * (double)templateSteps_);
 				if (step < 0) step = 0;
 				if (step >= templateSteps_) step = templateSteps_ - 1;
-				captureTemplateStep(step, pitchTarget_, gate);
+				float capturedPitch = pitchTarget_;
+				if (mode == 0 || mode == 1)
+					capturedPitch = std::round(capturedPitch * 12.f) / 12.f;
+				captureTemplateStep(step, capturedPitch, gate);
 			}
 		}
 	} else {
@@ -1937,16 +1939,17 @@ struct SampleGateEditor : Widget {
 			nvgStroke(vg);
 		}
 
-		// Pitch line.
+		// Pitch steps: one horizontal segment per step so each note is a flat
+		// line and note changes show as vertical jumps.
 		nvgStrokeColor(vg, nvgRGB(0xe8, 0xb3, 0x4a));
 		nvgStrokeWidth(vg, 1.5f);
 		nvgBeginPath(vg);
-		bool first = true;
 		for (int i = scrollStep_; i < scrollStep_ + perScreen && i < steps; i++) {
-			float x = stepX(i) + sw * 0.5f;
+			float x0 = stepX(i);
+			float x1 = x0 + sw;
 			float y = pitchToY(module_->template_[i].pitch);
-			if (first) { nvgMoveTo(vg, x, y); first = false; }
-			else { nvgLineTo(vg, x, y); }
+			nvgMoveTo(vg, x0 + 1.f, y);
+			nvgLineTo(vg, x1 - 1.f, y);
 		}
 		nvgStroke(vg);
 
