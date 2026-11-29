@@ -204,7 +204,7 @@ struct SampleGate : Module {
 		configInput(PLAY_TRIG_INPUT, "Play trigger");
 		configInput(LOOP_TRIG_INPUT, "Loop trigger");
 		configInput(GATE_TRIG_INPUT, "Gate");
-		configInput(V_OCT_INPUT, "V/Oct");
+		configInput(V_OCT_INPUT, "Transpose");
 
 		configOutput(AUDIO_OUT_L, "Audio left");
 		configOutput(AUDIO_OUT_R, "Audio right");
@@ -1081,8 +1081,8 @@ struct SampleGate : Module {
 				stretchNeedsReset_ = true;
 			freezeWasOn_ = freeze;
 			if (stretchMode_ != 0 && !freeze && f > 0) {
-				float voct = clampF(inputs[V_OCT_INPUT].isConnected() ? inputs[V_OCT_INPUT].getVoltage() : 0.f, -4.f, 4.f);
-				float pitch = (float)powf(2.f, voct);
+				// TRANX is a CV-only transpose: it never varispeeds the audio.
+				float pitch = 1.f;
 				float rateRatio = (float)(wavSampleRate_ / args.sampleRate);
 				if (stretchNeedsReset_ || stretchLastMode_ != stretchMode_ || stretchLastS_ != s || stretchLastE_ != e || stretchLastLoop_ != doLoop || stretchLastR_ != rateRatio) {
 					SGStretcher::Source src;
@@ -1130,9 +1130,9 @@ struct SampleGate : Module {
 				outL = (samples_[i0 * 2] * (1.f - frac) + samples_[i1 * 2] * frac) * 5.f;
 				outR = (samples_[i0 * 2 + 1] * (1.f - frac) + samples_[i1 * 2 + 1] * frac) * 5.f;
 				if (!paramOn(FREEZE_PARAM)) {
-					float voct = inputs[V_OCT_INPUT].isConnected() ? inputs[V_OCT_INPUT].getVoltage() : 0.f;
-					voct = clampF(voct, -4.f, 4.f);
-					double rate = (double)wavSampleRate_ / args.sampleRate * (double)powf(2.f, voct) * (double)syncRate_;
+					// TRANX is a CV-only transpose: playback rate follows only
+					// the clock sync, never the transpose input.
+					double rate = (double)wavSampleRate_ / args.sampleRate * (double)syncRate_;
 					if (rate < 0.001) rate = 0.001;
 					if (rate > 64.0) rate = 64.0;
 					pos_ += rate;
@@ -1338,18 +1338,18 @@ struct SampleGate : Module {
 			}
 		}
 
+		// TRANX: one CV-only transpose input, summed to the final V/Oct output
+		// (all Harmony voices included). It does not touch audio or playback
+		// rate; the range is +/-1 V.
+		float tranx = clampF(inputs[V_OCT_INPUT].isConnected() ? inputs[V_OCT_INPUT].getVoltage() : 0.f, -1.f, 1.f);
 		// S&H is Sample & Hold on the V/Oct output: while the converter is
 		// sounding (gate open or playing) random pitch jitters fire with
 		// probability PROB; the knob scales the amplitude and the rate of
 		// the variations.
 		float sh = clampF(params[SH_PARAM].getValue(), 0.f, 1.f);
 		bool sounding = gate || playing_;
-		float voctOut = 0.f;
-		if (inputs[V_OCT_INPUT].isConnected())
-			voctOut = inputs[V_OCT_INPUT].getVoltage();
-		else if (sounding || pitchTargetSet_)
-			voctOut = pitchTarget_;
-		pitchVoct_ = clampF(voctOut, -4.f, 4.f);
+		float baseVoct = (sounding || pitchTargetSet_) ? pitchTarget_ : 0.f;
+		pitchVoct_ = clampF(baseVoct + tranx, -4.f, 4.f);
 		if (sh > 0.f && sounding) {
 			// One variation per ~44 ms at low knob, faster as it rises.
 			float interval = (float)args.sampleRate * (0.044f * (1.f - 0.8f * sh) + 0.004f);
@@ -1358,7 +1358,7 @@ struct SampleGate : Module {
 				if (random01() < prob) {
 					// About +/- 8 cents at low knob, up to +/- 32 cents at max.
 					float jitterVoct = (random01() * 2.f - 1.f) * (0.067f + 0.267f * sh);
-					pitchVoct_ += jitterVoct;
+					pitchVoct_ = clampF(pitchVoct_ + jitterVoct, -4.f, 4.f);
 				}
 			}
 			varyCounter_ += 1.f;
@@ -1366,14 +1366,14 @@ struct SampleGate : Module {
 
 		outputs[AUDIO_OUT_L].setVoltage(outL);
 		outputs[AUDIO_OUT_R].setVoltage(outR);
-		if (mode == 1 && !inputs[V_OCT_INPUT].isConnected() && (stableChordCount_ > 0 || chordCount_ > 0)) {
+		if (mode == 1 && (stableChordCount_ > 0 || chordCount_ > 0)) {
 			const float* src = stableChordCount_ > 0 ? stableChordVoct_ : chordVoct_;
 			int srcCount = stableChordCount_ > 0 ? stableChordCount_ : chordCount_;
 			int ch = std::max(1, std::min(srcCount, SG_MAX_CHORD_VOICES));
 			outputs[V_OCT_OUT].setChannels(ch);
 			outputs[GATE_OUT].setChannels(ch);
 			for (int c = 0; c < ch; c++) {
-				outputs[V_OCT_OUT].setVoltage(clampF(src[c], -4.f, 4.f), c);
+				outputs[V_OCT_OUT].setVoltage(clampF(src[c] + tranx, -4.f, 4.f), c);
 				outputs[GATE_OUT].setVoltage(gate ? 10.f : 0.f, c);
 			}
 		} else {
@@ -1588,26 +1588,6 @@ struct SampleGateModeSwitch : app::Switch {
 	}
 };
 
-/** Raster STJ flame badge. The panel is an SVG and the bundled nanoSVG
- *  ignores <image>, so the PNG is painted by a widget (same approach as
- *  Balatube and VocalLamma). */
-struct SampleGateLogoWidget : Widget {
-	std::string imagePath;
-
-	void draw(const DrawArgs& args) override {
-		if (imagePath.empty())
-			return;
-		std::shared_ptr<window::Image> image = APP->window->loadImage(imagePath);
-		if (!image || image->handle < 0)
-			return;
-		nvgBeginPath(args.vg);
-		nvgRect(args.vg, 0, 0, box.size.x, box.size.y);
-		NVGpaint paint = nvgImagePattern(args.vg, 0, 0, box.size.x, box.size.y, 0.f, image->handle, 1.f);
-		nvgFillPaint(args.vg, paint);
-		nvgFill(args.vg);
-	}
-};
-
 struct SampleGateWidget : ModuleWidget {
 	SampleGate* module_ = NULL;
 
@@ -1631,37 +1611,31 @@ struct SampleGateWidget : ModuleWidget {
 			addParam(b);
 		};
 
-		// Transport: three toggles with their trigger inputs underneath.
-		addToggle(Vec(33, 209), SampleGate::REC_PARAM, nvgRGB(0xd2, 0x3a, 0x3a));
-		addToggle(Vec(69, 209), SampleGate::PLAY_PARAM, nvgRGB(0x4a, 0x90, 0xd9));
-		addToggle(Vec(105, 209), SampleGate::LOOP_PARAM, nvgRGB(0xe0, 0xa6, 0x3a));
-		addInput(createInputCentered<PJ301MPort>(Vec(33, 240), module, SampleGate::REC_TRIG_INPUT));
-		addInput(createInputCentered<PJ301MPort>(Vec(69, 240), module, SampleGate::PLAY_TRIG_INPUT));
-		addInput(createInputCentered<PJ301MPort>(Vec(105, 240), module, SampleGate::LOOP_TRIG_INPUT));
+		// Transport: REC / PLAY / LOOP / FREEZE, with trigger inputs under REC-LOOP.
+		addToggle(Vec(33, 272), SampleGate::REC_PARAM, nvgRGB(0xd2, 0x3a, 0x3a));
+		addToggle(Vec(69, 272), SampleGate::PLAY_PARAM, nvgRGB(0x4a, 0x90, 0xd9));
+		addToggle(Vec(105, 272), SampleGate::LOOP_PARAM, nvgRGB(0xe0, 0xa6, 0x3a));
+		addToggle(Vec(141, 272), SampleGate::FREEZE_PARAM, nvgRGB(0x46, 0xc8, 0xd9));
+		addInput(createInputCentered<PJ301MPort>(Vec(33, 302), module, SampleGate::REC_TRIG_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(69, 302), module, SampleGate::PLAY_TRIG_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(105, 302), module, SampleGate::LOOP_TRIG_INPUT));
 
-		// Start/end and freeze.
-		addParam(createParamCentered<RoundLargeBlackKnob>(Vec(148, 209), module, SampleGate::START_PARAM));
-		addParam(createParamCentered<RoundLargeBlackKnob>(Vec(186, 209), module, SampleGate::END_PARAM));
-		addToggle(Vec(225, 209), SampleGate::FREEZE_PARAM, nvgRGB(0x46, 0xc8, 0xd9));
+		// Start/end line up in column above S&H and PROB.
+		addParam(createParamCentered<RoundSmallBlackKnob>(Vec(195, 272), module, SampleGate::START_PARAM));
+		addParam(createParamCentered<RoundSmallBlackKnob>(Vec(235, 272), module, SampleGate::END_PARAM));
 
-		// Gate/CV converter section.
-		addParam(createParamCentered<SampleGateModeSwitch>(Vec(30, 295), module, SampleGate::MODE_PARAM));
-		addParam(createParamCentered<RoundLargeBlackKnob>(Vec(195, 294), module, SampleGate::SH_PARAM));
-		addParam(createParamCentered<RoundLargeBlackKnob>(Vec(235, 294), module, SampleGate::PROB_PARAM));
+		// Gate/CV converter: S&H amount and probability on the right.
+		addParam(createParamCentered<RoundSmallBlackKnob>(Vec(195, 302), module, SampleGate::SH_PARAM));
+		addParam(createParamCentered<RoundSmallBlackKnob>(Vec(235, 302), module, SampleGate::PROB_PARAM));
 
-		// Bottom I/O: GATE and V/OCT in (left), V/OCT and GATE out (right).
-		addInput(createInputCentered<PJ301MPort>(Vec(34, 345), module, SampleGate::GATE_TRIG_INPUT));
-		addInput(createInputCentered<PJ301MPort>(Vec(72, 345), module, SampleGate::V_OCT_INPUT));
-		addOutput(createOutputCentered<PJ301MPort>(Vec(198, 345), module, SampleGate::V_OCT_OUT));
-		addOutput(createOutputCentered<PJ301MPort>(Vec(235, 345), module, SampleGate::GATE_OUT));
-
-		// STJ flame badge in the middle of the bottom row.
-		SampleGateLogoWidget* logo = new SampleGateLogoWidget;
-		logo->imagePath = asset::plugin(pluginInstance, "res/Logo.png");
-		Vec logoSize = Vec(44.f, 44.f);
-		logo->box.size = logoSize;
-		logo->box.pos = Vec(134.f, 345.f).minus(logoSize.div(2));
-		addChild(logo);
+		// Bottom row: cyclic mode switch, TRANX input, V/OCT and GATE outputs.
+		// GATE_TRIG_INPUT (id 7) is intentionally left as a hole so old patches
+		// keep their port ids; the input itself is no longer on the panel.
+		// Mode switch raised a few pixels so the "MODE" label fits underneath.
+		addParam(createParamCentered<SampleGateModeSwitch>(Vec(30, 336), module, SampleGate::MODE_PARAM));
+		addInput(createInputCentered<PJ301MPort>(Vec(160, 342), module, SampleGate::V_OCT_INPUT));
+		addOutput(createOutputCentered<PJ301MPort>(Vec(198, 342), module, SampleGate::V_OCT_OUT));
+		addOutput(createOutputCentered<PJ301MPort>(Vec(235, 342), module, SampleGate::GATE_OUT));
 	}
 
 	void draw(const DrawArgs& args) override {
@@ -1714,11 +1688,13 @@ struct SampleGateWidget : ModuleWidget {
 		};
 		outRing(201, 42);
 		outRing(238, 42);
-		outRing(198, 345);
-		outRing(235, 345);
+		outRing(198, 342);
+		outRing(235, 342);
 
-		// Display panel.
-		float dx = 11.f, dy = 72.f, dw = 248.f, dh = 106.f;
+		// Display panel: waveform overview on top, CV template editor below.
+		float dx = 11.f, dy = 72.f, dw = 248.f, dh = 178.f;
+		float waveTop = dy, waveBottom = dy + 70.f;
+		float editorTop = dy + 76.f, editorBottom = dy + dh - 2.f;
 		nvgBeginPath(vg);
 		nvgRoundedRect(vg, dx, dy, dw, dh, 3.f);
 		nvgFillColor(vg, nvgRGBA(0x0f, 0x11, 0x18, 0xff));
@@ -1763,9 +1739,9 @@ struct SampleGateWidget : ModuleWidget {
 		float waveMin[232] = {};
 		float waveMax[232] = {};
 		float x0 = dx + 8.f, x1 = dx + dw - 8.f;
-		float y0 = dy + 27.f, y1 = dy + dh - 8.f;
+		float y0 = waveTop + 27.f, y1 = waveBottom - 8.f;
 		float w = x1 - x0, h = y1 - y0, cy = (y0 + y1) * 0.5f;
-		float markerTop = dy + 5.f, markerBottom = dy + dh - 5.f;
+		float markerTop = waveTop + 5.f, markerBottom = waveBottom - 5.f;
 
 		if (m) {
 			std::lock_guard<std::recursive_mutex> lock(m->mutex_);
@@ -1818,10 +1794,10 @@ struct SampleGateWidget : ModuleWidget {
 		}
 
 		nvgSave(vg);
-		nvgScissor(vg, dx, dy, dw, dh);
+		nvgScissor(vg, dx, waveTop, dw, waveBottom - waveTop);
 		if (!sampleOk) {
-			text(135, dy + dh * 0.5f - 6.f, "No sample loaded", dim, 8.f);
-			text(135, dy + dh * 0.5f + 10.f, "Drop a WAV file here", nvgRGB(0x70, 0x70, 0x80), 7.f);
+			text(135, (waveTop + waveBottom) * 0.5f - 6.f, "No sample loaded", dim, 8.f);
+			text(135, (waveTop + waveBottom) * 0.5f + 10.f, "Drop a WAV file here", nvgRGB(0x70, 0x70, 0x80), 7.f);
 		} else {
 			// Center line.
 			nvgBeginPath(vg);
@@ -1909,6 +1885,42 @@ struct SampleGateWidget : ModuleWidget {
 		}
 		nvgRestore(vg);
 
+		// Divider between the waveform overview and the CV template editor.
+		nvgBeginPath(vg);
+		nvgMoveTo(vg, dx + 1.f, waveBottom + 3.f);
+		nvgLineTo(vg, dx + dw - 1.f, waveBottom + 3.f);
+		nvgStrokeColor(vg, nvgRGB(0x3a, 0x3a, 0x4a));
+		nvgStrokeWidth(vg, 1.f);
+		nvgStroke(vg);
+
+		// CV template editor area. The real editor is added in the next step;
+		// this grid reserves the space and validates the split display.
+		nvgSave(vg);
+		nvgScissor(vg, dx + 1.f, editorTop, dw - 2.f, editorBottom - editorTop);
+		float gx0 = dx + 8.f, gx1 = dx + dw - 8.f;
+		float gy0 = editorTop + 16.f, gy1 = editorBottom - 6.f;
+		nvgStrokeColor(vg, nvgRGBA(0x4a, 0x4a, 0x5e, 0x55));
+		nvgStrokeWidth(vg, 1.f);
+		for (int i = 0; i <= 4; i++) {
+			float y = gy0 + (gy1 - gy0) * (float)i / 4.f;
+			nvgBeginPath(vg);
+			nvgMoveTo(vg, gx0, y);
+			nvgLineTo(vg, gx1, y);
+			nvgStroke(vg);
+		}
+		for (int i = 0; i <= 8; i++) {
+			float x = gx0 + (gx1 - gx0) * (float)i / 8.f;
+			nvgBeginPath(vg);
+			nvgMoveTo(vg, x, gy0);
+			nvgLineTo(vg, x, gy1);
+			nvgStroke(vg);
+		}
+		textLeft(dx + 8.f, editorTop + 7.f, "CV TEMPLATE", gold, 6.5f);
+		textRight(dx + dw - 8.f, editorTop + 7.f, "FREEZE TO EDIT", dim, 6.f);
+		text(135.f, (gy0 + gy1) * 0.5f - 4.f, "Freeze to capture", dim, 7.5f);
+		text(135.f, (gy0 + gy1) * 0.5f + 9.f, "the last loop as a CV template", nvgRGB(0x70, 0x70, 0x80), 6.5f);
+		nvgRestore(vg);
+
 		if (recording) {
 			nvgBeginPath(vg);
 			nvgRoundedRect(vg, dx, dy, dw, dh, 3.f);
@@ -1922,34 +1934,25 @@ struct SampleGateWidget : ModuleWidget {
 		}
 
 		// Transport labels.
-		text(33, 186, "REC", light, 7.f);
-		text(69, 186, "PLAY", light, 7.f);
-		text(105, 186, "LOOP", light, 7.f);
-		text(148, 186, "START", light, 7.f);
-		text(186, 186, "END", light, 7.f);
-		text(225, 186, "FREEZE", light, 7.f);
+		text(33, 253, "REC", light, 7.f);
+		text(69, 253, "PLAY", light, 7.f);
+		text(105, 253, "LOOP", light, 7.f);
+		text(141, 253, "FREEZE", light, 7.f);
+		text(195, 253, "START", light, 7.f);
+		text(235, 253, "END", light, 7.f);
 
-		// Separator and converter label.
-		text(135, 264, "GATE/CV CONVERTER", gold, 7.f);
-		nvgBeginPath(vg);
-		nvgRect(vg, 18.f, 272.f, 235.f, 1.f);
-		nvgFillColor(vg, gold);
-		nvgFill(vg);
-
-		// Converter labels.
-		textLeft(44, 281, "MELODY", dim, 7.f);
-		textLeft(44, 295, "HARMONY", dim, 7.f);
-		textLeft(44, 309, "GROOVE", dim, 7.f);
-		text(195, 316, "S&H", dim, 7.f);
-		text(235, 316, "PROB", dim, 7.f);
-		text(53, 329, "IN", nvgRGB(0x70, 0x70, 0x80), 6.5f);
-		text(216, 329, "OUT", nvgRGB(0x70, 0x70, 0x80), 6.5f);
+		// Converter controls.
+		text(195, 320, "S&H", dim, 7.f);
+		text(235, 320, "PROB", dim, 7.f);
+		textLeft(46, 322, "MELODY", dim, 7.f);
+		textLeft(46, 334, "HARMONY", dim, 7.f);
+		textLeft(46, 346, "GROOVE", dim, 7.f);
+		text(30, 362, "MODE", dim, 6.5f);
 
 		// Bottom jack labels.
-		text(34, 366, "GATE", dim, 7.f);
-		text(72, 366, "V/OCT", dim, 7.f);
-		text(198, 366, "V/OCT", dim, 7.f);
-		text(235, 366, "GATE", dim, 7.f);
+		text(160, 362, "TRANX", dim, 7.f);
+		text(198, 362, "V/OCT", dim, 7.f);
+		text(235, 362, "GATE", dim, 7.f);
 
 	}
 
