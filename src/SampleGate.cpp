@@ -525,6 +525,8 @@ struct SampleGate : Module {
 		syncRate_ = clockSyncRatio();
 		setParam(PLAY_PARAM, 1.f);
 		stretchNeedsReset_ = true;
+		if (!paramOn(FREEZE_PARAM))
+			resetTemplateCapture();
 	}
 	void stopPlayback() {
 		std::lock_guard<std::recursive_mutex> lock(mutex_);
@@ -1162,12 +1164,16 @@ struct SampleGate : Module {
 
 		bool freeze = paramOn(FREEZE_PARAM);
 		bool freezeJustOn = freeze && !freezeWasOn_;
+		bool freezeJustOff = !freeze && freezeWasOn_;
 		if (freezeJustOn) {
-			resetTemplateCapture();
+			// Freeze the loop that was just captured while FREEZE was off.
 			commitTemplateCapture();
 		}
-		if (freezeWasOn_ && !freeze)
+		if (freezeJustOff) {
+			// Leave the captured buffers intact so toggling FREEZE back on
+			// without playing does not erase the edited template.
 			stretchNeedsReset_ = true;
+		}
 		freezeWasOn_ = freeze;
 
 		float outL = 0.f, outR = 0.f;
@@ -1869,23 +1875,39 @@ struct SampleGateEditor : Widget {
 		return (box.size.x - margin * 2.f) / (float)perScreen;
 	}
 
+	// The parent draws us manually on top of the display so the editor is
+	// never hidden by the display background. Event handling still works
+	// because we remain a child widget.
 	void draw(const DrawArgs& args) override {
 		Widget::draw(args);
+	}
+
+	void render(NVGcontext* vg) {
 		if (!module_) return;
-		NVGcontext* vg = args.vg;
 		std::lock_guard<std::recursive_mutex> lock(module_->mutex_);
+		nvgSave(vg);
+		nvgTranslate(vg, box.pos.x, box.pos.y);
+		nvgScissor(vg, 0.f, 0.f, box.size.x, box.size.y);
 		int steps = module_->templateSteps_;
 		if (!module_->templateValid_ || steps <= 0) {
+			nvgBeginPath(vg);
+			nvgRect(vg, 0.f, 0.f, box.size.x, box.size.y);
+			nvgFillColor(vg, nvgRGBA(0x0f, 0x11, 0x18, 0xff));
+			nvgFill(vg);
 			nvgFillColor(vg, nvgRGB(0x9a, 0x9a, 0xa8));
 			nvgFontSize(vg, 7.f);
 			nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
 			nvgText(vg, box.size.x * 0.5f, box.size.y * 0.4f, "No template captured", NULL);
 			nvgText(vg, box.size.x * 0.5f, box.size.y * 0.6f, "Play and press FREEZE", NULL);
+			nvgRestore(vg);
 			return;
 		}
 
 		int perScreen = stepsPerScreen();
-		if (perScreen <= 0) return;
+		if (perScreen <= 0) {
+			nvgRestore(vg);
+			return;
+		}
 		float sw = stepWidth();
 		float x0 = stepX(scrollStep_);
 
@@ -1963,6 +1985,7 @@ struct SampleGateEditor : Widget {
 		nvgFontSize(vg, 6.f);
 		nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
 		nvgText(vg, 4.f, 3.f, module_->templateSnapSemitones_ ? "SNAP" : "FREE", NULL);
+		nvgRestore(vg);
 	}
 
 	void onButton(const ButtonEvent& e) override {
@@ -2003,6 +2026,8 @@ struct SampleGateEditor : Widget {
 	void onDragMove(const DragMoveEvent& e) override {
 		if (!module_ || dragStep_ < 0) return;
 		Vec p = APP->scene->rack->getMousePos().minus(getAbsoluteOffset(Vec()));
+		p.x = clampF(p.x, 0.f, box.size.x);
+		p.y = clampF(p.y, 0.f, box.size.y);
 		consumeRelease_ = true;
 		if (dragGate_) {
 			float localX = p.x - stepX(dragStep_);
@@ -2421,6 +2446,9 @@ struct SampleGateWidget : ModuleWidget {
 		text(198, 362, "V/OCT", dim, 7.f);
 		text(235, 362, "GATE", dim, 7.f);
 
+		// Draw the CV template editor on top of the display when FREEZE is on.
+		if (freeze && editor_)
+			editor_->render(vg);
 	}
 
 	void onPathDrop(const PathDropEvent& e) override {
