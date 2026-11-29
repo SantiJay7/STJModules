@@ -428,9 +428,35 @@ struct SampleGate : Module {
 				s.pitch = templateCapturePitch_[i] / (float)templateCaptureCount_[i];
 			else
 				s.pitch = 0.f;
+			// Store notes as discrete semitones so the captured template is
+			// editable and readable.
+			s.pitch = std::round(s.pitch * 12.f) / 12.f;
 			s.gate = templateCaptureGate_[i];
 			s.gateLength = s.gate ? 0.5f : 0.f;
 			template_[i] = s;
+		}
+		// Merge consecutive gated steps with the same pitch into single notes.
+		// The first step carries the gate and its length spans the run; the
+		// following steps are gate-off so the editor and playback show one
+		// continuous note instead of a gate per step.
+		int i = 0;
+		while (i < templateSteps_) {
+			if (!template_[i].gate) {
+				i++;
+				continue;
+			}
+			int j = i + 1;
+			while (j < templateSteps_ && template_[j].gate &&
+			       fabsf(template_[j].pitch - template_[i].pitch) < 0.01f) {
+				j++;
+			}
+			int len = j - i;
+			template_[i].gateLength = std::min((float)len, (float)(templateSteps_ - i));
+			for (int k = i + 1; k < j; k++) {
+				template_[k].gate = false;
+				template_[k].gateLength = 0.5f;
+			}
+			i = j;
 		}
 		templateValid_ = true;
 		templatePhase_ = 0.0;
@@ -1625,7 +1651,7 @@ struct SampleGate : Module {
 					json_t* gateLenJ = json_object_get(stepJ, "gateLength");
 					template_[i].pitch = pitchJ ? (float)json_real_value(pitchJ) : 0.f;
 					template_[i].gate = gateJ ? json_boolean_value(gateJ) : false;
-					template_[i].gateLength = gateLenJ ? clampF((float)json_real_value(gateLenJ), 0.f, 1.f) : 0.5f;
+					template_[i].gateLength = gateLenJ ? clampF((float)json_real_value(gateLenJ), 0.f, 256.f) : 0.5f;
 				}
 				templateValid_ = true;
 				templatePhase_ = 0.0;
@@ -1835,13 +1861,13 @@ struct SampleGateEditor : Widget {
 	}
 
 	float pitchToY(float pitch) {
-		float pitchMin = -2.f, pitchMax = 2.f;
+		float pitchMin = -4.f, pitchMax = 4.f;
 		float t = (pitch - pitchMin) / (pitchMax - pitchMin);
 		return (1.f - t) * (box.size.y - 24.f);
 	}
 
 	float yToPitch(float y) {
-		float pitchMin = -2.f, pitchMax = 2.f;
+		float pitchMin = -4.f, pitchMax = 4.f;
 		float t = 1.f - y / (box.size.y - 24.f);
 		return pitchMin + t * (pitchMax - pitchMin);
 	}
@@ -2052,7 +2078,8 @@ struct SampleGateEditor : Widget {
 		consumeRelease_ = true;
 		if (dragGate_) {
 			float localX = p.x - stepX(dragStep_);
-			float gl = clampF(localX / stepWidth(), 0.f, 1.f);
+			float maxLen = std::min(256.f, (float)(steps() - dragStep_));
+			float gl = clampF(localX / stepWidth(), 0.f, maxLen);
 			if (gl < 0.05f) {
 				module_->template_[dragStep_].gate = false;
 				module_->template_[dragStep_].gateLength = 0.5f;
