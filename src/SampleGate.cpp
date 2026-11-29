@@ -1785,6 +1785,7 @@ struct SampleGateEditor : Widget {
 	int zoomBars_ = 1;
 	int scrollStep_ = 0;
 	int dragStep_ = -1;
+	int hoverStep_ = -1;
 	bool dragGate_ = false;
 	float dragStartY_ = 0.f;
 	float dragStartValue_ = 0.f;
@@ -1965,6 +1966,34 @@ struct SampleGateEditor : Widget {
 			nvgFill(vg);
 		}
 
+		// Divider between pitch and gate editing zones.
+		nvgBeginPath(vg);
+		nvgMoveTo(vg, 0.f, box.size.y - 24.f);
+		nvgLineTo(vg, box.size.x, box.size.y - 24.f);
+		nvgStrokeColor(vg, nvgRGBA(0x4a, 0x4a, 0x5e, 0x80));
+		nvgStrokeWidth(vg, 1.f);
+		nvgStroke(vg);
+
+		// Highlight the step under the mouse.
+		if (hoverStep_ >= scrollStep_ && hoverStep_ < scrollStep_ + perScreen) {
+			float hx = stepX(hoverStep_);
+			nvgBeginPath(vg);
+			nvgRect(vg, hx, 0.f, sw, box.size.y);
+			nvgStrokeColor(vg, nvgRGBA(0xff, 0xff, 0xff, 0x18));
+			nvgStrokeWidth(vg, 1.f);
+			nvgStroke(vg);
+		}
+
+		// Highlight the step being dragged.
+		if (dragStep_ >= scrollStep_ && dragStep_ < scrollStep_ + perScreen) {
+			float dx = stepX(dragStep_);
+			nvgBeginPath(vg);
+			nvgRect(vg, dx + 0.5f, 0.5f, sw - 1.f, box.size.y - 1.f);
+			nvgStrokeColor(vg, nvgRGBA(0xff, 0xff, 0xff, 0x55));
+			nvgStrokeWidth(vg, 1.f);
+			nvgStroke(vg);
+		}
+
 		// Playhead.
 		if (module_->playing_) {
 			double phase = module_->templatePhase_;
@@ -1999,28 +2028,16 @@ struct SampleGateEditor : Widget {
 			if (step >= 0 && step < steps()) {
 				dragStep_ = step;
 				dragStartY_ = p.y;
+				dragGate_ = gateZone(p.y);
+				dragStartValue_ = dragGate_ ? module_->template_[step].gateLength
+				                            : module_->template_[step].pitch;
 				consumeRelease_ = false;
-				if (gateZone(p.y)) {
-					dragGate_ = true;
-					dragStartValue_ = module_->template_[step].gateLength;
-					// Immediate toggle if the click is far from the current bar.
-					bool wasGate = module_->template_[step].gate;
-					float sw = stepWidth();
-					float localX = p.x - stepX(step);
-					if (localX > sw * module_->template_[step].gateLength + 3.f || !wasGate) {
-						module_->template_[step].gate = true;
-						module_->template_[step].gateLength = clampF(localX / sw, 0.1f, 1.f);
-						consumeRelease_ = true;
-					}
-				} else {
-					dragGate_ = false;
-					dragStartValue_ = module_->template_[step].pitch;
-				}
 				e.consume(this);
 			}
 		} else if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_RELEASE) {
-			if (dragStep_ >= 0 && !consumeRelease_ && !dragGate_) {
-				// Click without drag toggles gate off/on in pitch zone? No-op for now.
+			if (dragStep_ >= 0 && !consumeRelease_ && dragGate_) {
+				// Click in the gate strip without dragging toggles the gate.
+				module_->template_[dragStep_].gate = !module_->template_[dragStep_].gate;
 			}
 			dragStep_ = -1;
 		}
@@ -2055,6 +2072,13 @@ struct SampleGateEditor : Widget {
 
 	void onDragEnd(const DragEndEvent& e) override {
 		dragStep_ = -1;
+	}
+
+	void onHover(const HoverEvent& e) override {
+		if (!module_ || !visible) return;
+		Vec p = e.pos.minus(box.pos);
+		hoverStep_ = stepAt(p.x);
+		e.consume(this);
 	}
 
 	void onHoverScroll(const HoverScrollEvent& e) override {
