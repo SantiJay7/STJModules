@@ -73,8 +73,9 @@ struct SampleGate : Module {
 		REC_TRIG_INPUT,
 		PLAY_TRIG_INPUT,
 		LOOP_TRIG_INPUT,
-		GATE_TRIG_INPUT,
+		GATE_TRIG_INPUT, // reserved hole; no longer on the panel
 		V_OCT_INPUT,
+		SH_INPUT,
 		NUM_INPUTS
 	};
 	enum OutputIds {
@@ -133,6 +134,7 @@ struct SampleGate : Module {
 	float convEnv_ = 0.f;
 	float fastEnv_ = 0.f;
 	float slowEnv_ = 0.f;
+	float shValue_ = 0.f;
 	float grooveCooldown_ = 0.f;
 	float grooveGateTimer_ = 0.f;
 	float retrigGap_ = 0.f;
@@ -143,7 +145,6 @@ struct SampleGate : Module {
 	bool gateBlocked_ = false;
 	float gateHold_ = 0.f;
 	bool pitchTargetSet_ = false;
-	float varyCounter_ = 0.f;
 	uint32_t rngState_ = 0x9e3779b9u;
 
 	// Last Gate/CV mode seen by the audio thread; resets the converter
@@ -193,8 +194,9 @@ struct SampleGate : Module {
 		configSwitch(LOOP_PARAM, 0.f, 1.f, 0.f, "Loop", {"Off", "On"});
 		configSwitch(FREEZE_PARAM, 0.f, 1.f, 0.f, "Freeze", {"Off", "On"});
 		configSwitch(MODE_PARAM, 0.f, 2.f, 0.f, "Gate/CV mode", {"Melody", "Harmony", "Groove"});
-		configParam(SH_PARAM, 0.f, 1.f, 0.f, "Sample & hold");
 		configParam(PROB_PARAM, 0.f, 1.f, 1.f, "Gate probability", "%", 0.f, 100.f);
+
+		configInput(SH_INPUT, "Sample & hold");
 
 		configInput(AUDIO_L_INPUT, "Audio left");
 		configInput(AUDIO_R_INPUT, "Audio right");
@@ -328,7 +330,6 @@ struct SampleGate : Module {
 		gateHold_ = 0.f;
 		pitchTarget_ = 0.f;
 		pitchTargetSet_ = false;
-		varyCounter_ = 0.f;
 		chordCount_ = 0;
 		for (int i = 0; i < SG_MAX_CHORD_VOICES; i++)
 			chordVoct_[i] = 0.f;
@@ -1212,6 +1213,13 @@ struct SampleGate : Module {
 		}
 		float gateDur = gateDuration_ > 0.f ? gateDuration_ : 0.012f;
 
+		// Sample & hold: capture the SH input on accepted onsets. In Harmony
+		// the lockout also blocks a new sample to avoid rolls/redobles.
+		if (onset && random01() < prob && inputs[SH_INPUT].isConnected()) {
+			if (mode != 1 || harmonyLockout_ <= 0.f)
+				shValue_ = inputs[SH_INPUT].getVoltage();
+		}
+
 		float est = pitchEst();
 		if (mode == 1)
 			est = roundf(est * 12.f) / 12.f;
@@ -1342,27 +1350,12 @@ struct SampleGate : Module {
 		// (all Harmony voices included). It does not touch audio or playback
 		// rate; the range is +/-1 V.
 		float tranx = clampF(inputs[V_OCT_INPUT].isConnected() ? inputs[V_OCT_INPUT].getVoltage() : 0.f, -1.f, 1.f);
-		// S&H is Sample & Hold on the V/Oct output: while the converter is
-		// sounding (gate open or playing) random pitch jitters fire with
-		// probability PROB; the knob scales the amplitude and the rate of
-		// the variations.
-		float sh = clampF(params[SH_PARAM].getValue(), 0.f, 1.f);
+
+		// S&H: shValue_ is sampled on accepted onsets from the SH input.
+		// It is summed with TRANX; the range is defined by the incoming signal.
 		bool sounding = gate || playing_;
 		float baseVoct = (sounding || pitchTargetSet_) ? pitchTarget_ : 0.f;
-		pitchVoct_ = clampF(baseVoct + tranx, -4.f, 4.f);
-		if (sh > 0.f && sounding) {
-			// One variation per ~44 ms at low knob, faster as it rises.
-			float interval = (float)args.sampleRate * (0.044f * (1.f - 0.8f * sh) + 0.004f);
-			if (varyCounter_ >= interval) {
-				varyCounter_ = 0.f;
-				if (random01() < prob) {
-					// About +/- 8 cents at low knob, up to +/- 32 cents at max.
-					float jitterVoct = (random01() * 2.f - 1.f) * (0.067f + 0.267f * sh);
-					pitchVoct_ = clampF(pitchVoct_ + jitterVoct, -4.f, 4.f);
-				}
-			}
-			varyCounter_ += 1.f;
-		}
+		pitchVoct_ = clampF(baseVoct + tranx + shValue_, -4.f, 4.f);
 
 		outputs[AUDIO_OUT_L].setVoltage(outL);
 		outputs[AUDIO_OUT_R].setVoltage(outR);
@@ -1373,7 +1366,7 @@ struct SampleGate : Module {
 			outputs[V_OCT_OUT].setChannels(ch);
 			outputs[GATE_OUT].setChannels(ch);
 			for (int c = 0; c < ch; c++) {
-				outputs[V_OCT_OUT].setVoltage(clampF(src[c] + tranx, -4.f, 4.f), c);
+				outputs[V_OCT_OUT].setVoltage(clampF(src[c] + tranx + shValue_, -4.f, 4.f), c);
 				outputs[GATE_OUT].setVoltage(gate ? 10.f : 0.f, c);
 			}
 		} else {
@@ -1624,8 +1617,8 @@ struct SampleGateWidget : ModuleWidget {
 		addParam(createParamCentered<RoundSmallBlackKnob>(Vec(195, 272), module, SampleGate::START_PARAM));
 		addParam(createParamCentered<RoundSmallBlackKnob>(Vec(235, 272), module, SampleGate::END_PARAM));
 
-		// Gate/CV converter: S&H amount and probability on the right.
-		addParam(createParamCentered<RoundSmallBlackKnob>(Vec(195, 302), module, SampleGate::SH_PARAM));
+		// Gate/CV converter: S&H input and probability knob on the right.
+		addInput(createInputCentered<PJ301MPort>(Vec(195, 302), module, SampleGate::SH_INPUT));
 		addParam(createParamCentered<RoundSmallBlackKnob>(Vec(235, 302), module, SampleGate::PROB_PARAM));
 
 		// Bottom row: cyclic mode switch, TRANX input, V/OCT and GATE outputs.
