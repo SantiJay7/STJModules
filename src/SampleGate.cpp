@@ -453,6 +453,30 @@ struct SampleGate : Module {
 		recordOpenNote_ = recordNoteCount_ - 1;
 	}
 
+	// Merge consecutive notes with the same pitch that are separated by
+	// tiny gaps or are spurious splits of a single sustained note.
+	void mergeTemplateNotes() {
+		int n = 0;
+		for (int i = 0; i < templateNoteCount_; i++) {
+			if (n > 0) {
+				NoteEvent& prev = template_[n - 1];
+				const NoteEvent& cur = template_[i];
+				bool samePitch = fabsf(prev.pitch - cur.pitch) < 0.02f;
+				bool close = cur.start - (prev.start + prev.duration) < 0.01f;
+				if (samePitch && close) {
+					float end = std::max(prev.start + prev.duration, cur.start + cur.duration);
+					prev.duration = end - prev.start;
+					prev.gateEnd = std::max(prev.gateEnd, cur.gateEnd);
+					continue;
+				}
+			}
+			if (n != i)
+				template_[n] = template_[i];
+			n++;
+		}
+		templateNoteCount_ = n;
+	}
+
 	// Finish the cycle at END: close the last note and publish it as the
 	// template that FREEZE will play back.
 	void endTemplateCycle() {
@@ -468,11 +492,12 @@ struct SampleGate : Module {
 			template_[n++] = recordNotes_[i];
 		}
 		templateNoteCount_ = n;
-		templateValid_ = n > 0;
+		mergeTemplateNotes();
+		templateValid_ = templateNoteCount_ > 0;
 		templatePhase_ = 0.0;
 		templatePrevGate_ = false;
-		DEBUG("endTemplateCycle: %d notes, bars=%d", n, templateBars_);
-		for (int i = 0; i < n; i++)
+		DEBUG("endTemplateCycle: %d notes, bars=%d", templateNoteCount_, templateBars_);
+		for (int i = 0; i < templateNoteCount_; i++)
 			DEBUG("  note %d: start=%.4f dur=%.4f pitch=%.3f", i,
 				template_[i].start, template_[i].duration, template_[i].pitch);
 	}
@@ -2586,8 +2611,13 @@ struct SampleGateWidget : ModuleWidget {
 		text(235, 362, "GATE", dim, 7.f);
 
 		// Draw the CV template editor on top of the display when FREEZE is on.
-		if (freeze && editor_)
+		if (freeze && editor_) {
+			if (!editor_->visible)
+				editor_->show();
 			editor_->render(vg);
+		} else if (editor_ && editor_->visible) {
+			editor_->hide();
+		}
 	}
 
 	void onPathDrop(const PathDropEvent& e) override {
