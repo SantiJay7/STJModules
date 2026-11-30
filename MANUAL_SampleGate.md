@@ -28,10 +28,11 @@ Supported WAV formats: 8/16/24/32-bit PCM and 32-bit float.
   **LOOP** is on.
 - **LOOP** enables loop mode. It never starts playback by itself: arm it and
   press **PLAY** to start a looped playback.
-- **FREEZE** freezes the CV conversion into a captured template and shows the
-  template editor. The sample keeps playing, so it can be used as a guide while
-  editing. While FREEZE is off the converter runs live; while FREEZE is on the
-  V/OCT and GATE outputs come from the captured template instead.
+- **FREEZE** arms a capture: the next complete START→END cycle is recorded and
+  frozen, then the template editor opens. The sample keeps playing, so it can
+  be used as a guide while editing. While the capture is armed or running, the
+  converter stays live; once frozen, the V/OCT and GATE outputs come from the
+  captured template instead.
 - **REC** is mutually exclusive with **PLAY** so the recorder cannot pick up
   its own output.
 - The inputs under **REC / PLAY / LOOP** toggle the same states on a rising
@@ -105,15 +106,23 @@ START→END cycle as a **CV template**: a list of notes with their real start
 time, duration and pitch, plus a gate whose length follows the configured
 **Gate duration**.
 
-Pressing **FREEZE** freezes that last complete cycle into the template and
-opens the editor in the lower half of the display. The sample keeps playing so
-you can compare the captured CV against the audio.
+Pressing **FREEZE** *arms* the capture instead of freezing the cycle that is
+already in progress. The display shows **ARMED / Waiting for START**; at the
+next START the capture begins (**RECORDING**) and the template freezes when
+the sample reaches END. This way the template always contains exactly one
+complete cycle, no matter when the button was pressed. If playback is stopped,
+pressing **PLAY** starts the capture at START.
+
+Once frozen, the editor opens in the lower half of the display. The sample
+keeps playing so you can compare the captured CV against the audio.
 
 - **Template length** follows the START/END region, capped at **8 bars**.
 - **Playback** follows the sample position, so the template and the audio loop
   start and end at exactly the same point.
 - **Turning FREEZE off** clears the template and returns to live conversion,
   so a new capture never overlaps with the previous one.
+- **PROB** also applies to template playback: each note is accepted or skipped
+  at its onset, and the decision is re-rolled on every loop.
 
 The editor is a **corrector**, not a full piano roll:
 

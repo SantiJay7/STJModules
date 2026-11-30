@@ -162,6 +162,9 @@ struct SampleGate : Module {
 	int recordNoteCount_ = 0;
 	int recordOpenNote_ = -1;
 	bool templateCycleActive_ = false;
+	// FREEZE arms a capture: the next full cycle is recorded and then frozen.
+	bool freezeArmed_ = false;
+	bool templateFrozen_ = false;
 
 	double templatePhase_ = 0.0;
 	double prevTemplatePhase_ = 0.0;
@@ -509,6 +512,31 @@ struct SampleGate : Module {
 				template_[i].start, template_[i].duration, template_[i].pitch);
 	}
 
+	// Called when playback reaches END. With FREEZE off it publishes the
+	// cycle that just ended and starts a new one. With FREEZE armed it waits
+	// for the next START to begin the capture, then freezes at the following
+	// END so the whole cycle is always recorded, regardless of when the
+	// button was pressed.
+	void handleLoopWrap(bool willLoop) {
+		if (!paramOn(FREEZE_PARAM)) {
+			endTemplateCycle();
+			if (willLoop)
+				beginTemplateCycle();
+		} else if (freezeArmed_) {
+			if (templateCycleActive_) {
+				endTemplateCycle();
+				templateFrozen_ = true;
+				freezeArmed_ = false;
+				templatePrevGate_ = false;
+				prevTemplatePhase_ = 0.0;
+				for (int i = 0; i < SG_MAX_TEMPLATE_NOTES; i++)
+					templateNoteState_[i] = 0;
+			} else if (willLoop) {
+				beginTemplateCycle();
+			}
+		}
+	}
+
 	float random01() {
 		rngState_ = rngState_ * 1664525u + 1013904223u;
 		return (float)(rngState_ >> 8) * (1.f / 16777216.f);
@@ -596,7 +624,7 @@ struct SampleGate : Module {
 		syncRate_ = clockSyncRatio();
 		setParam(PLAY_PARAM, 1.f);
 		stretchNeedsReset_ = true;
-		if (!paramOn(FREEZE_PARAM))
+		if (!paramOn(FREEZE_PARAM) || freezeArmed_)
 			beginTemplateCycle();
 	}
 	void stopPlayback() {
@@ -613,7 +641,7 @@ struct SampleGate : Module {
 		syncRate_ = clockSyncRatio();
 		setParam(PLAY_PARAM, 1.f);
 		stretchNeedsReset_ = true;
-		if (!paramOn(FREEZE_PARAM))
+		if (!paramOn(FREEZE_PARAM) || freezeArmed_)
 			beginTemplateCycle();
 	}
 
@@ -1260,22 +1288,32 @@ struct SampleGate : Module {
 		bool freezeJustOn = freeze && !freezeWasOn_;
 		bool freezeJustOff = !freeze && freezeWasOn_;
 		if (freezeJustOn) {
-			// If a cycle with notes is in progress, close it at END and
-			// publish it; otherwise keep the last complete cycle.
-			DEBUG("freezeJustOn: active=%d count=%d valid=%d", templateCycleActive_, recordNoteCount_, templateValid_);
-			if (templateCycleActive_ && recordNoteCount_ > 0)
-				endTemplateCycle();
+			// Arm the capture: discard any partial cycle and wait for the
+			// next START, then record one full START->END cycle and freeze.
+			clearTemplate();
+			freezeArmed_ = true;
+			templateFrozen_ = false;
+			prevTemplatePhase_ = 0.0;
 		}
 		if (freezeJustOff) {
 			// Back to live conversion: drop the frozen template so a new
 			// capture never overlaps with the previous one.
-			DEBUG("freezeJustOff");
+			freezeArmed_ = false;
+			templateFrozen_ = false;
 			clearTemplate();
 			if (playing_ && !samples_.empty())
 				beginTemplateCycle();
 			stretchNeedsReset_ = true;
 		}
 		freezeWasOn_ = freeze;
+		// Restored patch or an inconsistent state: if FREEZE is on and a
+		// template exists, play it; if there is none, arm a fresh capture.
+		if (freeze && !templateFrozen_ && !freezeArmed_) {
+			if (templateValid_)
+				templateFrozen_ = true;
+			else
+				freezeArmed_ = true;
+		}
 
 		float outL = 0.f, outR = 0.f;
 		if (recording_) {
@@ -1322,10 +1360,8 @@ struct SampleGate : Module {
 					outL = sl * 5.f;
 					outR = sr * 5.f;
 					pos_ = stretcher_.position();
-					if (!freeze && pos_ < prevPos) {
-						endTemplateCycle();
-						beginTemplateCycle();
-					}
+					if (pos_ < prevPos)
+						handleLoopWrap(true);
 				} else {
 					playing_ = false;
 					pos_ = (double)s;
@@ -1355,14 +1391,11 @@ struct SampleGate : Module {
 				if (rate > 64.0) rate = 64.0;
 				pos_ += rate;
 				if (pos_ >= (double)e) {
-					if (!freeze)
-						endTemplateCycle();
+					handleLoopWrap(doLoop);
 					if (doLoop) {
 						double span = (double)(e - s);
 						if (span < 1.0) span = 1.0;
 						pos_ = (double)s + std::fmod(pos_ - (double)s, span);
-						if (!freeze)
-							beginTemplateCycle();
 					} else {
 						playing_ = false;
 						pos_ = (double)s;
@@ -1388,7 +1421,7 @@ struct SampleGate : Module {
 
 		float tranx = clampF(inputs[V_OCT_INPUT].isConnected() ? inputs[V_OCT_INPUT].getVoltage() : 0.f, -1.f, 1.f);
 
-		if (!freeze) {
+		if (!templateFrozen_) {
 		// The converter follows the sample playback while it is sounding,
 		// otherwise it follows the live audio input. This keeps the top audio
 		// input useful both for recording and for live conversion.
@@ -1575,10 +1608,12 @@ struct SampleGate : Module {
 		pitchVoct_ = clampF(baseVoct + tranx + shValue_, -4.f, 4.f);
 
 		// Record note events from the live conversion, one START->END cycle.
-		if (playing_ && !samples_.empty()) {
-			if (!templateCycleActive_)
+		// While FREEZE is armed the capture only starts on the next wrap, so
+		// a partially played cycle is never recorded.
+		if (playing_ && !samples_.empty() && !templateFrozen_) {
+			if (!templateCycleActive_ && !paramOn(FREEZE_PARAM))
 				beginTemplateCycle();
-			if (onset && pitchHistCount_ > 0)
+			if (templateCycleActive_ && onset && pitchHistCount_ > 0)
 				recordTemplateOnset(pos_, pitchTarget_);
 		}
 	} else {
@@ -1628,7 +1663,7 @@ struct SampleGate : Module {
 
 	outputs[AUDIO_OUT_L].setVoltage(outL);
 	outputs[AUDIO_OUT_R].setVoltage(outR);
-	if (!freeze && mode == 1 && (stableChordCount_ > 0 || chordCount_ > 0)) {
+	if (!templateFrozen_ && mode == 1 && (stableChordCount_ > 0 || chordCount_ > 0)) {
 		const float* src = stableChordCount_ > 0 ? stableChordVoct_ : chordVoct_;
 		int srcCount = stableChordCount_ > 0 ? stableChordCount_ : chordCount_;
 		int ch = std::max(1, std::min(srcCount, SG_MAX_CHORD_VOICES));
@@ -1950,12 +1985,12 @@ struct SampleGateEditor : Widget {
 
 	void step() override {
 		if (!module_) return;
-		bool freeze = module_->paramOn(SampleGate::FREEZE_PARAM);
-		if (freeze && !visible)
+		bool frozen = module_->templateFrozen_;
+		if (frozen && !visible)
 			show();
-		else if (!freeze && visible)
+		else if (!frozen && visible)
 			hide();
-		if (freeze) {
+		if (frozen) {
 			zoomBars_ = std::min(8, std::max(1, zoomBars_));
 			clampScroll();
 		}
@@ -2559,7 +2594,9 @@ struct SampleGateWidget : ModuleWidget {
 		}
 		nvgRestore(vg);
 
-		bool freeze = module_ ? module_->paramOn(SampleGate::FREEZE_PARAM) : false;
+		bool frozen = module_ ? module_->templateFrozen_ : false;
+		bool armed = module_ ? module_->freezeArmed_ : false;
+		bool capturing = armed && module_->templateCycleActive_;
 
 		// Divider between the waveform overview and the CV template editor.
 		nvgBeginPath(vg);
@@ -2569,8 +2606,9 @@ struct SampleGateWidget : ModuleWidget {
 		nvgStrokeWidth(vg, 1.f);
 		nvgStroke(vg);
 
-		if (!freeze) {
-			// CV template editor placeholder shown when FREEZE is off.
+		if (!frozen) {
+			// CV template editor placeholder shown while FREEZE is off or
+			// while an armed capture waits for the next START.
 			nvgSave(vg);
 			nvgScissor(vg, dx + 1.f, editorTop, dw - 2.f, editorBottom - editorTop);
 			float gx0 = dx + 8.f, gx1 = dx + dw - 8.f;
@@ -2592,9 +2630,19 @@ struct SampleGateWidget : ModuleWidget {
 				nvgStroke(vg);
 			}
 			textLeft(dx + 8.f, editorTop + 7.f, "CV TEMPLATE", gold, 6.5f);
-			textRight(dx + dw - 8.f, editorTop + 7.f, "FREEZE TO EDIT", dim, 6.f);
-			text(135.f, (gy0 + gy1) * 0.5f - 4.f, "Freeze to capture", dim, 7.5f);
-			text(135.f, (gy0 + gy1) * 0.5f + 9.f, "the last loop as a CV template", nvgRGB(0x70, 0x70, 0x80), 6.5f);
+			if (capturing)
+				textRight(dx + dw - 8.f, editorTop + 7.f, "RECORDING", nvgRGB(0xff, 0x60, 0x60), 6.f);
+			else if (armed)
+				textRight(dx + dw - 8.f, editorTop + 7.f, "ARMED", gold, 6.f);
+			else
+				textRight(dx + dw - 8.f, editorTop + 7.f, "FREEZE TO EDIT", dim, 6.f);
+			if (armed) {
+				text(135.f, (gy0 + gy1) * 0.5f - 4.f, capturing ? "Recording this cycle" : "Waiting for START", gold, 7.5f);
+				text(135.f, (gy0 + gy1) * 0.5f + 9.f, capturing ? "freezes at END" : "the next full cycle will be captured", nvgRGB(0x70, 0x70, 0x80), 6.5f);
+			} else {
+				text(135.f, (gy0 + gy1) * 0.5f - 4.f, "Freeze to capture", dim, 7.5f);
+				text(135.f, (gy0 + gy1) * 0.5f + 9.f, "the last loop as a CV template", nvgRGB(0x70, 0x70, 0x80), 6.5f);
+			}
 			nvgRestore(vg);
 		}
 
@@ -2631,8 +2679,9 @@ struct SampleGateWidget : ModuleWidget {
 		text(198, 362, "V/OCT", dim, 7.f);
 		text(235, 362, "GATE", dim, 7.f);
 
-		// Draw the CV template editor on top of the display when FREEZE is on.
-		if (freeze && editor_) {
+		// Draw the CV template editor on top of the display once the armed
+		// capture has frozen a full cycle.
+		if (frozen && editor_) {
 			if (!editor_->visible)
 				editor_->show();
 			editor_->render(vg);
