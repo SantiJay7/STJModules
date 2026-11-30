@@ -152,11 +152,12 @@ struct SampleGate : Module {
 	bool templateValid_ = false;
 	bool templateSnapSemitones_ = true;
 
-	// Live recorder: one cycle is captured, then frozen by FREEZE.
-	bool templateRecording_ = false;
-	int templateOpenNote_ = -1;
-	double templateRecordStart_ = 0.0;
-	bool templateLastGate_ = false;
+	// Live recorder: one START->END cycle at a time. The last complete cycle
+	// is copied to template_ and is what FREEZE plays back.
+	NoteEvent recordNotes_[SG_MAX_TEMPLATE_NOTES];
+	int recordNoteCount_ = 0;
+	int recordOpenNote_ = -1;
+	bool templateCycleActive_ = false;
 
 	double templatePhase_ = 0.0;
 	bool templatePrevGate_ = false;
@@ -381,8 +382,9 @@ struct SampleGate : Module {
 		templateBars_ = 1;
 		templatePhase_ = 0.0;
 		templatePrevGate_ = false;
-		templateRecording_ = false;
-		templateOpenNote_ = -1;
+		templateCycleActive_ = false;
+		recordNoteCount_ = 0;
+		recordOpenNote_ = -1;
 		for (int i = 0; i < SG_MAX_TEMPLATE_NOTES; i++)
 			template_[i] = NoteEvent();
 	}
@@ -403,15 +405,12 @@ struct SampleGate : Module {
 		return std::min(SG_MAX_TEMPLATE_BARS, bars);
 	}
 
-	void startTemplateRecord() {
+	// Start a fresh recording cycle when playback crosses START.
+	void beginTemplateCycle() {
 		templateBars_ = computeTemplateBars();
-		templateNoteCount_ = 0;
-		templateOpenNote_ = -1;
-		templateLastGate_ = false;
-		templateRecording_ = true;
-		templateRecordStart_ = (double)startFrame();
-		for (int i = 0; i < SG_MAX_TEMPLATE_NOTES; i++)
-			template_[i] = NoteEvent();
+		recordNoteCount_ = 0;
+		recordOpenNote_ = -1;
+		templateCycleActive_ = true;
 	}
 
 	double loopPhase(double pos) {
@@ -420,52 +419,46 @@ struct SampleGate : Module {
 		double span = (double)(e - s);
 		if (span <= 0.0)
 			return 0.0;
-		double phase = (pos - (double)s) / span;
-		return clampF(phase, 0.0, 1.0);
+		return clampF((pos - (double)s) / span, 0.0, 1.0);
 	}
 
-	void closeTemplateNote(double pos) {
-		if (!templateRecording_ || templateOpenNote_ < 0)
+	void closeRecordNote(double pos) {
+		if (recordOpenNote_ < 0)
 			return;
-		NoteEvent& ev = template_[templateOpenNote_];
-		ev.duration = std::max(0.f, (float)(loopPhase(pos) - (double)ev.start));
-		templateOpenNote_ = -1;
-	}
-
-	void openTemplateNote(double pos, float pitch) {
-		if (!templateRecording_ || templateNoteCount_ >= SG_MAX_TEMPLATE_NOTES)
-			return;
-		NoteEvent& ev = template_[templateNoteCount_++];
-		ev.start = (float)loopPhase(pos);
-		ev.duration = 0.f;
-		ev.pitch = pitch;
-		templateOpenNote_ = templateNoteCount_ - 1;
+		recordNotes_[recordOpenNote_].duration =
+			std::max(0.f, (float)(loopPhase(pos) - (double)recordNotes_[recordOpenNote_].start));
+		recordOpenNote_ = -1;
 	}
 
 	void recordTemplateOnset(double pos, float pitch) {
-		if (!templateRecording_)
+		if (!templateCycleActive_)
 			return;
-		closeTemplateNote(pos);
-		openTemplateNote(pos, pitch);
+		closeRecordNote(pos);
+		if (recordNoteCount_ >= SG_MAX_TEMPLATE_NOTES)
+			return;
+		NoteEvent& ev = recordNotes_[recordNoteCount_++];
+		ev.start = (float)loopPhase(pos);
+		ev.duration = 0.f;
+		ev.pitch = pitch;
+		recordOpenNote_ = recordNoteCount_ - 1;
 	}
 
-	void finishTemplateRecord() {
-		if (!templateRecording_)
+	// Finish the cycle at END: close the last note and publish it as the
+	// template that FREEZE will play back.
+	void endTemplateCycle() {
+		if (!templateCycleActive_)
 			return;
-		closeTemplateNote((double)endFrameClamped());
-		templateRecording_ = false;
-		templateOpenNote_ = -1;
-		// Drop zero-length notes (onsets with no duration).
+		closeRecordNote((double)endFrameClamped());
+		templateCycleActive_ = false;
+		recordOpenNote_ = -1;
 		int n = 0;
-		for (int i = 0; i < templateNoteCount_; i++) {
-			if (template_[i].duration <= 0.001f)
+		for (int i = 0; i < recordNoteCount_; i++) {
+			if (recordNotes_[i].duration <= 0.001f)
 				continue;
-			if (n != i)
-				template_[n] = template_[i];
-			n++;
+			template_[n++] = recordNotes_[i];
 		}
 		templateNoteCount_ = n;
-		templateValid_ = templateNoteCount_ > 0;
+		templateValid_ = n > 0;
 		templatePhase_ = 0.0;
 		templatePrevGate_ = false;
 	}
@@ -558,7 +551,7 @@ struct SampleGate : Module {
 		setParam(PLAY_PARAM, 1.f);
 		stretchNeedsReset_ = true;
 		if (!paramOn(FREEZE_PARAM))
-			startTemplateRecord();
+			beginTemplateCycle();
 	}
 	void stopPlayback() {
 		std::lock_guard<std::recursive_mutex> lock(mutex_);
@@ -575,7 +568,7 @@ struct SampleGate : Module {
 		setParam(PLAY_PARAM, 1.f);
 		stretchNeedsReset_ = true;
 		if (!paramOn(FREEZE_PARAM))
-			startTemplateRecord();
+			beginTemplateCycle();
 	}
 
 	static uint16_t readU16(const uint8_t* p) {
@@ -1200,13 +1193,13 @@ struct SampleGate : Module {
 		bool freezeJustOn = freeze && !freezeWasOn_;
 		bool freezeJustOff = !freeze && freezeWasOn_;
 		if (freezeJustOn) {
-			// Freeze the cycle that was just recorded while FREEZE was off.
-			finishTemplateRecord();
+			// If a cycle is in progress, close it at END and publish it.
+			endTemplateCycle();
 		}
 		if (freezeJustOff) {
-			// Back to live conversion: start a fresh recording if playing.
+			// Back to live conversion: start recording the next cycle.
 			if (playing_ && !samples_.empty())
-				startTemplateRecord();
+				beginTemplateCycle();
 			stretchNeedsReset_ = true;
 		}
 		freezeWasOn_ = freeze;
@@ -1256,8 +1249,10 @@ struct SampleGate : Module {
 					outL = sl * 5.f;
 					outR = sr * 5.f;
 					pos_ = stretcher_.position();
-					if (templateRecording_ && pos_ < prevPos)
-						finishTemplateRecord();
+					if (pos_ < prevPos) {
+						endTemplateCycle();
+						beginTemplateCycle();
+					}
 				} else {
 					playing_ = false;
 					pos_ = (double)s;
@@ -1287,12 +1282,12 @@ struct SampleGate : Module {
 				if (rate > 64.0) rate = 64.0;
 				pos_ += rate;
 				if (pos_ >= (double)e) {
-					if (templateRecording_)
-						finishTemplateRecord();
+					endTemplateCycle();
 					if (doLoop) {
 						double span = (double)(e - s);
 						if (span < 1.0) span = 1.0;
 						pos_ = (double)s + std::fmod(pos_ - (double)s, span);
+						beginTemplateCycle();
 					} else {
 						playing_ = false;
 						pos_ = (double)s;
@@ -1504,28 +1499,20 @@ struct SampleGate : Module {
 		float baseVoct = (sounding || pitchTargetSet_) ? pitchTarget_ : 0.f;
 		pitchVoct_ = clampF(baseVoct + tranx + shValue_, -4.f, 4.f);
 
-		// Record note events from the live conversion, one cycle only.
-		if (templateRecording_ && playing_ && !samples_.empty()) {
+		// Record note events from the live conversion, one START->END cycle.
+		if (playing_ && !samples_.empty()) {
+			if (!templateCycleActive_)
+				beginTemplateCycle();
 			if (onset && pitchHistCount_ > 0)
 				recordTemplateOnset(pos_, pitchTarget_);
-			templateLastGate_ = gate;
 		}
 	} else {
 		// Template playback: freeze replaces the live converter with the
 		// recorded note events, synced to the loop speed.
 		if (templateValid_ && templateNoteCount_ > 0 && playing_) {
-			int s = startFrame();
-			int e = endFrameClamped();
-			double loopLen = (double)(e - s);
-			if (loopLen > 0.0) {
-				double naturalRate = (double)wavSampleRate_ / args.sampleRate;
-				double playRate = naturalRate * (double)syncRate_;
-				templatePhase_ += playRate / loopLen;
-				if (templatePhase_ >= 1.0)
-					templatePhase_ = std::fmod(templatePhase_, 1.0);
-				if (templatePhase_ < 0.0)
-					templatePhase_ = 0.0;
-			}
+			// Phase follows the sample position directly, so the template
+			// cycle and the audio loop start and end at exactly the same point.
+			templatePhase_ = loopPhase(pos_);
 			float phase = (float)templatePhase_;
 			bool noteActive = false;
 			float notePitch = 0.f;
@@ -1954,7 +1941,7 @@ struct SampleGateEditor : Widget {
 			nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
 			nvgText(vg, box.size.x * 0.5f, box.size.y * 0.4f, "No notes captured", NULL);
 			nvgText(vg, box.size.x * 0.5f, box.size.y * 0.6f,
-				module_->templateRecording_ ? "Recording..." : "Play, then FREEZE", NULL);
+				module_->templateCycleActive_ ? "Recording..." : "Play, then FREEZE", NULL);
 			nvgRestore(vg);
 			return;
 		}
@@ -2674,7 +2661,7 @@ struct SampleGateWidget : ModuleWidget {
 			menu->addChild(createMenuItem("Record one cycle", m->templateValid_ ? "captured" : "",
 				[=]() {
 					std::lock_guard<std::recursive_mutex> lock(m->mutex_);
-					m->startTemplateRecord();
+					m->beginTemplateCycle();
 				}));
 			menu->addChild(createMenuItem("Clear template", "",
 				[=]() {
