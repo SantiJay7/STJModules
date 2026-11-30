@@ -2023,12 +2023,13 @@ struct SampleGateEditor : Widget {
 				continue;
 			float y = pitchToY(ev.pitch);
 
+			// Rounded pitch segment with a small gap at the end so
+			// consecutive notes do not visually merge.
+			float xEnd = std::max(x0 + 1.f, x1 - 1.f);
 			nvgBeginPath(vg);
-			nvgMoveTo(vg, x0, y);
-			nvgLineTo(vg, x1, y);
-			nvgStrokeColor(vg, nvgRGB(0xe8, 0xb3, 0x4a));
-			nvgStrokeWidth(vg, 1.5f);
-			nvgStroke(vg);
+			nvgRoundedRect(vg, x0, y - 1.5f, std::max(1.f, xEnd - x0), 3.f, 1.f);
+			nvgFillColor(vg, nvgRGB(0xe8, 0xb3, 0x4a));
+			nvgFill(vg);
 
 			// Trigger line at the onset, plus a thin bar for the configured
 			// gate duration.
