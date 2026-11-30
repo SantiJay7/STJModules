@@ -461,6 +461,10 @@ struct SampleGate : Module {
 		templateValid_ = n > 0;
 		templatePhase_ = 0.0;
 		templatePrevGate_ = false;
+		DEBUG("endTemplateCycle: %d notes, bars=%d", n, templateBars_);
+		for (int i = 0; i < n; i++)
+			DEBUG("  note %d: start=%.4f dur=%.4f pitch=%.3f", i,
+				template_[i].start, template_[i].duration, template_[i].pitch);
 	}
 
 	float random01() {
@@ -1216,11 +1220,13 @@ struct SampleGate : Module {
 		if (freezeJustOn) {
 			// If a cycle with notes is in progress, close it at END and
 			// publish it; otherwise keep the last complete cycle.
+			DEBUG("freezeJustOn: active=%d count=%d valid=%d", templateCycleActive_, recordNoteCount_, templateValid_);
 			if (templateCycleActive_ && recordNoteCount_ > 0)
 				endTemplateCycle();
 		}
 		if (freezeJustOff) {
 			// Back to live conversion: start recording the next cycle.
+			DEBUG("freezeJustOff");
 			if (playing_ && !samples_.empty())
 				beginTemplateCycle();
 			stretchNeedsReset_ = true;
@@ -2036,11 +2042,18 @@ struct SampleGateEditor : Widget {
 		nvgFontSize(vg, 6.f);
 		nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
 		nvgText(vg, 4.f, 3.f, module_->templateSnapSemitones_ ? "SNAP" : "FREE", NULL);
-		char status[40];
-		snprintf(status, sizeof(status), "%d n / %d b %s", notes(), bars(),
-			module_->templateCycleActive_ ? "REC" : "");
-		nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_TOP);
-		nvgText(vg, box.size.x - 4.f, 3.f, status, NULL);
+		// Status strip at the bottom so it is clearly visible.
+		char status[48];
+		snprintf(status, sizeof(status), "%d notes / %d bars%s", notes(), bars(),
+			module_->templateCycleActive_ ? " REC" : "");
+		nvgBeginPath(vg);
+		nvgRect(vg, 0.f, box.size.y - 8.f, box.size.x, 8.f);
+		nvgFillColor(vg, nvgRGBA(0x20, 0x24, 0x30, 0xc0));
+		nvgFill(vg);
+		nvgFillColor(vg, nvgRGB(0xdf, 0xdf, 0xe9));
+		nvgFontSize(vg, 6.5f);
+		nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+		nvgText(vg, 4.f, box.size.y - 4.f, status, NULL);
 		nvgRestore(vg);
 	}
 
