@@ -143,7 +143,8 @@ struct SampleGate : Module {
 	static constexpr int SG_MAX_TEMPLATE_BARS = 8;
 	struct NoteEvent {
 		float start = 0.f;
-		float duration = 0.f;
+		float duration = 0.f; // musical duration until the next onset
+		float gateEnd = 0.f;  // gate off time (start + configured gate duration)
 		float pitch = 0.f;
 	};
 	NoteEvent template_[SG_MAX_TEMPLATE_NOTES];
@@ -425,8 +426,10 @@ struct SampleGate : Module {
 	void closeRecordNote(double pos) {
 		if (recordOpenNote_ < 0)
 			return;
-		recordNotes_[recordOpenNote_].duration =
-			std::max(0.f, (float)(loopPhase(pos) - (double)recordNotes_[recordOpenNote_].start));
+		NoteEvent& ev = recordNotes_[recordOpenNote_];
+		ev.duration = std::max(0.f, (float)(loopPhase(pos) - (double)ev.start));
+		if (ev.gateEnd <= 0.f)
+			ev.gateEnd = ev.start + ev.duration;
 		recordOpenNote_ = -1;
 	}
 
@@ -440,6 +443,13 @@ struct SampleGate : Module {
 		ev.start = (float)loopPhase(pos);
 		ev.duration = 0.f;
 		ev.pitch = pitch;
+		// The gate length follows the configured gate duration, converted to
+		// a fraction of the loop. Envelope mode (<=0) closes at the next onset.
+		double loopSec = regionSeconds();
+		if (gateDuration_ > 0.f && loopSec > 0.0)
+			ev.gateEnd = ev.start + (float)(gateDuration_ / loopSec);
+		else
+			ev.gateEnd = 0.f;
 		recordOpenNote_ = recordNoteCount_ - 1;
 	}
 
@@ -1549,7 +1559,7 @@ struct SampleGate : Module {
 			float notePitch = 0.f;
 			for (int i = 0; i < templateNoteCount_; i++) {
 				const NoteEvent& ev = template_[i];
-				if (phase >= ev.start && phase < ev.start + ev.duration) {
+				if (phase >= ev.start && phase < ev.gateEnd) {
 					noteActive = true;
 					notePitch = ev.pitch;
 					break;
@@ -1618,6 +1628,7 @@ struct SampleGate : Module {
 				json_t* noteJ = json_object();
 				json_object_set_new(noteJ, "start", json_real(template_[i].start));
 				json_object_set_new(noteJ, "duration", json_real(template_[i].duration));
+				json_object_set_new(noteJ, "gateEnd", json_real(template_[i].gateEnd));
 				json_object_set_new(noteJ, "pitch", json_real(template_[i].pitch));
 				json_array_append_new(arr, noteJ);
 			}
@@ -1684,6 +1695,9 @@ struct SampleGate : Module {
 				json_t* pitchJ = json_object_get(noteJ, "pitch");
 				template_[i].start = startJ ? clampF((float)json_real_value(startJ), 0.f, 1.f) : 0.f;
 				template_[i].duration = durationJ ? clampF((float)json_real_value(durationJ), 0.f, 1.f) : 0.f;
+				json_t* gateEndJ = json_object_get(noteJ, "gateEnd");
+				template_[i].gateEnd = gateEndJ ? clampF((float)json_real_value(gateEndJ), 0.f, 1.f)
+				                               : template_[i].start + template_[i].duration;
 				template_[i].pitch = pitchJ ? (float)json_real_value(pitchJ) : 0.f;
 			}
 			templateNoteCount_ = n;
@@ -1703,6 +1717,7 @@ struct SampleGate : Module {
 				json_t* pitchJ = json_object_get(stepJ, "pitch");
 				template_[count].start = (float)i / (float)n;
 				template_[count].duration = 1.f / (float)n;
+				template_[count].gateEnd = template_[count].start + template_[count].duration;
 				template_[count].pitch = pitchJ ? (float)json_real_value(pitchJ) : 0.f;
 				count++;
 			}
@@ -2014,7 +2029,7 @@ struct SampleGateEditor : Widget {
 			nvgStroke(vg);
 
 			nvgBeginPath(vg);
-			nvgRect(vg, x0, box.size.y - 14.f, std::max(1.f, x1 - x0), 10.f);
+			nvgRect(vg, x0, box.size.y - 14.f, std::max(1.f, phaseToX(ev.gateEnd) - x0), 10.f);
 			nvgFillColor(vg, nvgRGBA(0x46, 0xc8, 0xd9, 0x75));
 			nvgFill(vg);
 
