@@ -164,7 +164,11 @@ struct SampleGate : Module {
 	bool templateCycleActive_ = false;
 
 	double templatePhase_ = 0.0;
+	double prevTemplatePhase_ = 0.0;
 	bool templatePrevGate_ = false;
+	// Per-note PROB evaluation for template playback: 0 = pending,
+	// 1 = accepted, 2 = rejected. Reset on each loop wrap.
+	uint8_t templateNoteState_[SG_MAX_TEMPLATE_NOTES] = {};
 	float grooveCooldown_ = 0.f;
 	float grooveGateTimer_ = 0.f;
 	float retrigGap_ = 0.f;
@@ -1584,14 +1588,25 @@ struct SampleGate : Module {
 			// Phase follows the sample position directly, so the template
 			// cycle and the audio loop start and end at exactly the same point.
 			templatePhase_ = loopPhase(pos_);
+			// On each loop wrap, re-arm the per-note PROB evaluation.
+			if (templatePhase_ < prevTemplatePhase_) {
+				for (int i = 0; i < SG_MAX_TEMPLATE_NOTES; i++)
+					templateNoteState_[i] = 0;
+			}
+			prevTemplatePhase_ = templatePhase_;
 			float phase = (float)templatePhase_;
+			float prob = clampF(params[PROB_PARAM].getValue(), 0.f, 1.f);
 			bool noteActive = false;
 			float notePitch = 0.f;
 			for (int i = 0; i < templateNoteCount_; i++) {
 				const NoteEvent& ev = template_[i];
 				if (phase >= ev.start && phase < ev.gateEnd) {
-					noteActive = true;
-					notePitch = ev.pitch;
+					if (templateNoteState_[i] == 0)
+						templateNoteState_[i] = (random01() < prob) ? 1 : 2;
+					if (templateNoteState_[i] == 1) {
+						noteActive = true;
+						notePitch = ev.pitch;
+					}
 					break;
 				}
 			}
