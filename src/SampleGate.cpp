@@ -1235,8 +1235,10 @@ struct SampleGate : Module {
 				endTemplateCycle();
 		}
 		if (freezeJustOff) {
-			// Back to live conversion: start recording the next cycle.
+			// Back to live conversion: drop the frozen template so a new
+			// capture never overlaps with the previous one.
 			DEBUG("freezeJustOff");
+			clearTemplate();
 			if (playing_ && !samples_.empty())
 				beginTemplateCycle();
 			stretchNeedsReset_ = true;
@@ -2025,13 +2027,24 @@ struct SampleGateEditor : Widget {
 			nvgMoveTo(vg, x0, y);
 			nvgLineTo(vg, x1, y);
 			nvgStrokeColor(vg, nvgRGB(0xe8, 0xb3, 0x4a));
-			nvgStrokeWidth(vg, 2.f);
+			nvgStrokeWidth(vg, 1.5f);
 			nvgStroke(vg);
 
+			// Trigger line at the onset, plus a thin bar for the configured
+			// gate duration.
 			nvgBeginPath(vg);
-			nvgRect(vg, x0, box.size.y - 14.f, std::max(1.f, phaseToX(ev.gateEnd) - x0), 10.f);
-			nvgFillColor(vg, nvgRGBA(0x46, 0xc8, 0xd9, 0x75));
-			nvgFill(vg);
+			nvgMoveTo(vg, x0, box.size.y - 16.f);
+			nvgLineTo(vg, x0, box.size.y - 2.f);
+			nvgStrokeColor(vg, nvgRGB(0x46, 0xc8, 0xd9));
+			nvgStrokeWidth(vg, 2.f);
+			nvgStroke(vg);
+			float gx = phaseToX(ev.gateEnd);
+			if (gx - x0 > 2.f) {
+				nvgBeginPath(vg);
+				nvgRect(vg, x0 + 1.f, box.size.y - 10.f, gx - x0 - 1.f, 3.f);
+				nvgFillColor(vg, nvgRGBA(0x46, 0xc8, 0xd9, 0x50));
+				nvgFill(vg);
+			}
 
 			if (i == hoverNote_ || i == dragNote_) {
 				nvgBeginPath(vg);
