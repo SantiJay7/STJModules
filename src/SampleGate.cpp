@@ -152,6 +152,9 @@ struct SampleGate : Module {
 	int templateBars_ = 1;
 	bool templateValid_ = false;
 	bool templateSnapSemitones_ = true;
+	// Temporal snap for note starts, in beats. 0 = free, 4 = 1 bar,
+	// 2 = 1/2, 1 = 1/4, 0.5 = 1/8, 0.25 = 1/16, 0.125 = 1/32.
+	float templateSnapBeats_ = 1.f;
 
 	// Live recorder: one START->END cycle at a time. The last complete cycle
 	// is copied to template_ and is what FREEZE plays back.
@@ -1647,6 +1650,7 @@ struct SampleGate : Module {
 		json_object_set_new(rootJ, "gateDuration", json_real(gateDuration_));
 		json_object_set_new(rootJ, "chordVoices", json_integer(chordVoices_));
 		json_object_set_new(rootJ, "templateSnapSemitones", json_boolean(templateSnapSemitones_));
+		json_object_set_new(rootJ, "templateSnapBeats", json_real(templateSnapBeats_));
 		if (templateValid_ && templateNoteCount_ > 0) {
 			json_t* obj = json_object();
 			json_object_set_new(obj, "bars", json_integer(templateBars_));
@@ -1706,6 +1710,9 @@ struct SampleGate : Module {
 		json_t* snapJ = json_object_get(rootJ, "templateSnapSemitones");
 		if (snapJ)
 			templateSnapSemitones_ = json_boolean_value(snapJ);
+		json_t* snapBeatsJ = json_object_get(rootJ, "templateSnapBeats");
+		if (snapBeatsJ)
+			templateSnapBeats_ = clampF((float)json_real_value(snapBeatsJ), 0.f, 4.f);
 		json_t* templateJ = json_object_get(rootJ, "template");
 		if (templateJ && json_is_object(templateJ)) {
 			json_t* barsJ = json_object_get(templateJ, "bars");
@@ -1914,9 +1921,7 @@ struct SampleGateEditor : Widget {
 	Vec dragStartPos_ = Vec(0.f, 0.f);
 	float dragStartValue_ = 0.f;
 
-	// Grid snap for note starts, in beats. 1 = 1/4 note, 0.5 = 1/8,
-	// 0 = free. Applied to start only; durations stay free.
-	float snapBeats_ = 1.f;
+	// Grid snap for note starts is read from the module (see the context menu).
 
 	explicit SampleGateEditor(SampleGate* m) : module_(m) {
 		box.pos = Vec(11.f, 148.f);
@@ -1972,9 +1977,10 @@ struct SampleGateEditor : Widget {
 	}
 
 	float snapPhase(float phase) {
-		if (snapBeats_ <= 0.f) return phase;
+		float snap = module_ ? module_->templateSnapBeats_ : 1.f;
+		if (snap <= 0.f) return phase;
 		float beats = phase * (float)bars() * 4.f;
-		beats = std::round(beats / snapBeats_) * snapBeats_;
+		beats = std::round(beats / snap) * snap;
 		return clampF(beats / ((float)bars() * 4.f), 0.f, 1.f);
 	}
 
@@ -2823,6 +2829,28 @@ struct SampleGateWidget : ModuleWidget {
 			menu->addChild(createCheckMenuItem("Snap pitch to semitones", "",
 				[=]() { return m->templateSnapSemitones_; },
 				[=]() { m->templateSnapSemitones_ = !m->templateSnapSemitones_; }));
+			auto snapText = [](float v) -> std::string {
+				if (v <= 0.f) return "Free";
+				if (v >= 4.f) return "1 bar";
+				if (v >= 2.f) return "1/2";
+				if (v >= 1.f) return "1/4";
+				if (v >= 0.5f) return "1/8";
+				if (v >= 0.25f) return "1/16";
+				return "1/32";
+			};
+			menu->addChild(createSubmenuItem("Snap note start", snapText(m->templateSnapBeats_), [=](ui::Menu* menu) {
+				struct SnapOpt { const char* label; float value; };
+				const SnapOpt opts[] = {
+					{"Free", 0.f}, {"1 bar", 4.f}, {"1/2", 2.f}, {"1/4", 1.f},
+					{"1/8", 0.5f}, {"1/16", 0.25f}, {"1/32", 0.125f}
+				};
+				for (const auto& opt : opts) {
+					float v = opt.value;
+					menu->addChild(createCheckMenuItem(opt.label, "",
+						[=]() { return fabsf(m->templateSnapBeats_ - v) < 0.001f; },
+						[=]() { m->templateSnapBeats_ = v; }));
+				}
+			}));
 		}
 	}
 };
