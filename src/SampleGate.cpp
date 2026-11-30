@@ -1506,7 +1506,7 @@ struct SampleGate : Module {
 
 		// Record note events from the live conversion, one cycle only.
 		if (templateRecording_ && playing_ && !samples_.empty()) {
-			if (onset && gate)
+			if (onset && pitchHistCount_ > 0)
 				recordTemplateOnset(pos_, pitchTarget_);
 			templateLastGate_ = gate;
 		}
@@ -1953,7 +1953,8 @@ struct SampleGateEditor : Widget {
 			nvgFontSize(vg, 7.f);
 			nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
 			nvgText(vg, box.size.x * 0.5f, box.size.y * 0.4f, "No notes captured", NULL);
-			nvgText(vg, box.size.x * 0.5f, box.size.y * 0.6f, "Play and press FREEZE", NULL);
+			nvgText(vg, box.size.x * 0.5f, box.size.y * 0.6f,
+				module_->templateRecording_ ? "Recording..." : "Play, then FREEZE", NULL);
 			nvgRestore(vg);
 			return;
 		}
