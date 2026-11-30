@@ -1883,7 +1883,7 @@ struct SampleGateEditor : Widget {
 	int zoomBars_ = 1;
 	int scrollBar_ = 0;
 	int dragNote_ = -1;
-	int dragMode_ = 0; // 0 = pitch, 1 = start, 2 = duration
+	int dragMode_ = 0; // 0 = undecided, 1 = pitch, 2 = duration, 3 = gateEnd, 4 = start
 	int hoverNote_ = -1;
 	Vec dragPos_ = Vec(0.f, 0.f);
 	Vec dragStartPos_ = Vec(0.f, 0.f);
@@ -1955,14 +1955,22 @@ struct SampleGateEditor : Widget {
 
 	int noteAt(float x, float y) {
 		int n = notes();
+		int best = -1;
+		float bestDist = 1e9f;
 		for (int i = 0; i < n; i++) {
 			const SampleGate::NoteEvent& ev = module_->template_[i];
 			float x0 = phaseToX(ev.start);
 			float x1 = phaseToX(ev.start + ev.duration);
-			if (x >= x0 - 3.f && x <= x1 + 3.f && fabsf(y - pitchToY(ev.pitch)) < 10.f)
-				return i;
+			if (x < x0 - 4.f || x > x1 + 4.f)
+				continue;
+			float dist = fabsf(y - pitchToY(ev.pitch));
+			if (dist < bestDist) {
+				bestDist = dist;
+				best = i;
+			}
 		}
-		return -1;
+		// Accept the closest note if it is reasonably near the pitch line.
+		return bestDist < 18.f ? best : -1;
 	}
 
 	// The parent draws us manually on top of the display.
@@ -2100,8 +2108,8 @@ struct SampleGateEditor : Widget {
 				dragStartValue_ = ev.pitch;
 				if (p.x > x1 - 6.f)
 					dragMode_ = 2;
-				else if (fabsf(p.y - pitchToY(ev.pitch)) < 6.f)
-					dragMode_ = 1;
+				else if (p.y > box.size.y - 18.f)
+					dragMode_ = 3;
 				else
 					dragMode_ = 0;
 				e.consume(this);
@@ -2118,25 +2126,62 @@ struct SampleGateEditor : Widget {
 		p.x = clampF(p.x, 0.f, box.size.x);
 		p.y = clampF(p.y, 0.f, box.size.y);
 		SampleGate::NoteEvent& ev = module_->template_[dragNote_];
+
+		// On the first meaningful drag, decide whether this is a pitch
+		// (vertical) or a start-position (horizontal) edit.
 		if (dragMode_ == 0) {
+			float dx = fabsf(p.x - dragStartPos_.x);
+			float dy = fabsf(p.y - dragStartPos_.y);
+			if (dx < 3.f && dy < 3.f) {
+				e.consume(this);
+				return;
+			}
+			dragMode_ = (dy > dx) ? 1 : 4;
+		}
+
+		if (dragMode_ == 1) {
 			float pitch = dragStartValue_ + (dragStartPos_.y - p.y) / (box.size.y - 18.f) * 8.f;
 			if (module_->templateSnapSemitones_ && !(APP->window->getMods() & RACK_MOD_CTRL))
 				pitch = std::round(pitch * 12.f) / 12.f;
 			ev.pitch = clampF(pitch, -4.f, 4.f);
-		} else if (dragMode_ == 1) {
+		} else if (dragMode_ == 4) {
 			float start = snapPhase(xToPhase(p.x));
 			float end = ev.start + ev.duration;
 			ev.start = std::min(start, end);
 			ev.duration = std::max(0.001f, end - ev.start);
-		} else {
-			float end = snapPhase(xToPhase(p.x));
+		} else if (dragMode_ == 2) {
+			float end = xToPhase(p.x);
 			ev.duration = std::max(0.001f, end - ev.start);
+		} else if (dragMode_ == 3) {
+			ev.gateEnd = clampF(xToPhase(p.x), ev.start + 0.001f, 1.f);
 		}
 		e.consume(this);
 	}
 
 	void onDragEnd(const DragEndEvent& e) override {
 		dragNote_ = -1;
+	}
+
+	void deleteNote(int n) {
+		if (!module_ || n < 0 || n >= notes()) return;
+		for (int i = n; i < notes() - 1; i++)
+			module_->template_[i] = module_->template_[i + 1];
+		module_->templateNoteCount_--;
+		module_->templateValid_ = module_->templateNoteCount_ > 0;
+		hoverNote_ = -1;
+	}
+
+	void onDoubleClick(const DoubleClickEvent& e) override {
+		if (!module_ || !visible) return;
+		deleteNote(hoverNote_);
+	}
+
+	void onHoverKey(const HoverKeyEvent& e) override {
+		if (!module_ || !visible) return;
+		if ((e.key == GLFW_KEY_DELETE || e.key == GLFW_KEY_BACKSPACE) && e.action == GLFW_PRESS) {
+			deleteNote(hoverNote_);
+			e.consume(this);
+		}
 	}
 
 	void onHover(const HoverEvent& e) override {
@@ -2148,11 +2193,16 @@ struct SampleGateEditor : Widget {
 
 	void onHoverScroll(const HoverScrollEvent& e) override {
 		if (!module_) return;
+		Vec p = e.pos.minus(box.pos);
 		if (APP->window->getMods() & RACK_MOD_CTRL) {
+			float phase = xToPhase(p.x);
 			if (e.scrollDelta.y > 0)
 				zoomBars_ = std::min(8, zoomBars_ * 2);
 			else
 				zoomBars_ = std::max(1, zoomBars_ / 2);
+			// Keep the phase under the cursor stable after zooming.
+			float newScroll = phase * (float)bars() - p.x / box.size.x * (float)barsVisible();
+			scrollBar_ = (int)std::round(newScroll);
 			clampScroll();
 		} else {
 			scrollBar_ += (e.scrollDelta.y > 0) ? -1 : 1;
