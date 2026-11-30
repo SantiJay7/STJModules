@@ -28,8 +28,10 @@ Supported WAV formats: 8/16/24/32-bit PCM and 32-bit float.
   **LOOP** is on.
 - **LOOP** enables loop mode. It never starts playback by itself: arm it and
   press **PLAY** to start a looped playback.
-- **FREEZE** holds the playback head. The current sample is held while the
-  gate/converter continues to operate.
+- **FREEZE** freezes the CV conversion into a captured template and shows the
+  template editor. The sample keeps playing, so it can be used as a guide while
+  editing. While FREEZE is off the converter runs live; while FREEZE is on the
+  V/OCT and GATE outputs come from the captured template instead.
 - **REC** is mutually exclusive with **PLAY** so the recorder cannot pick up
   its own output.
 - The inputs under **REC / PLAY / LOOP** toggle the same states on a rising
@@ -51,7 +53,8 @@ Supported WAV formats: 8/16/24/32-bit PCM and 32-bit float.
   active tag (for example `SYNC 4 BARS [WSOLA]`). **Tonal (phase vocoder)** is
   present in the engine but disabled in the menu while it is still being
   validated.
-- The bottom **V/OCT** input transposes sample playback over a ±4 octave range.
+- The bottom **TRANX** input is a CV-only transpose of ±1 V. It is summed to
+  the final V/Oct output and never changes the playback speed of the sample.
 
 ## Gate/CV mode switch
 
@@ -81,11 +84,10 @@ pitch is available at **V/OCT** and the activity/transient gate at **GATE**.
 - **GROOVE**: transient detection. Each detected attack emits a short gate
   pulse, while the V/Oct output holds the last detected pitch while the gate is
   open.
-- **S&H** adds random pitch jitter to the **V/Oct** output while the converter
-  is sounding (gate open or sample playing). The knob scales the jitter
-  amplitude and the jitter rate; **PROB** sets the probability that each jitter
-  event fires. With **S&H** at 0% the V/Oct output carries the detected pitch
-  directly.
+- **S&H** is an input jack, not a knob. Its voltage is sampled on every onset
+  accepted by **PROB** and added to the V/Oct output. The range of the effect
+  is defined by the incoming signal, so it can be used for pitch jitter,
+  controlled randomization or external modulation.
 - **PROB** sets the probability (0–100%) that a note or transient produces a
   gate. At 0% no gates are emitted; at 100% every event is passed. In **Groove**
   the same probability rolls the transient gate and the pitch jitter.
@@ -95,6 +97,38 @@ pitch is available at **V/OCT** and the activity/transient gate at **GATE**.
 
 The Gate output is 0/10 V. The V/Oct output is relative to C4 and follows the
 standard 1 V/octave convention.
+
+## CV template and editor
+
+While **PLAY** runs with **FREEZE off**, the converter records one full
+START→END cycle as a **CV template**: a list of notes with their real start
+time, duration and pitch, plus a gate whose length follows the configured
+**Gate duration**.
+
+Pressing **FREEZE** freezes that last complete cycle into the template and
+opens the editor in the lower half of the display. The sample keeps playing so
+you can compare the captured CV against the audio.
+
+- **Template length** follows the START/END region, capped at **8 bars**.
+- **Playback** follows the sample position, so the template and the audio loop
+  start and end at exactly the same point.
+- **Turning FREEZE off** clears the template and returns to live conversion,
+  so a new capture never overlaps with the previous one.
+
+The editor is a **corrector**, not a full piano roll:
+
+- Drag a note **vertically** to change its pitch (snap to semitones, Ctrl for
+  free pitch).
+- Drag a note **horizontally** to move its start, using the temporal snap
+  selected in the context menu.
+- Drag its **right edge** to change its musical duration (free, no snap).
+- Drag in the **gate strip** at the bottom to change the gate end.
+- **Double-click** a note or press **Delete / Backspace** over it to remove it.
+- **Ctrl+mouse wheel** zooms in/out around the cursor; the mouse wheel scrolls.
+
+The context menu offers **Record one cycle**, **Clear template**, **Snap pitch
+to semitones** and **Snap note start** (Free, 1 bar, 1/2, 1/4, 1/8, 1/16,
+1/32). The template and the snap settings are saved in the patch.
 
 ## Tips
 
@@ -107,5 +141,5 @@ standard 1 V/octave convention.
 - Use Groove with drum loops or percussive material.
 - If the converter tracks the live input instead of the sample, unplug the
   top audio inputs or wait until the sample finishes playing.
-- The module is currently a development build (2.13.4) and is not yet in the
+- The module is currently a development build (2.14.0) and is not yet in the
   VCV Library.

@@ -14,7 +14,7 @@ Keyboard mapper: 46 assignable keys, momentary/toggle, fader/knob with height & 
 Morphing modal drum: MATERIAL slides from a double leather patch to a plastic patch. 4 voices with a per-channel rotor, stereo out, Exciter for the attack and Harmonics for saturation.
 
 ### SampleGate (`SampleGate`)
-18 HP sampler/player and audio-to-CV converter. Records up to 30 seconds or loads a WAV, with start/end markers, one-shot/loop/freeze, V/Oct transpose, and Melody/Harmony/Groove pitch and gate extraction.
+18 HP sampler/player and audio-to-CV converter. Records up to 30 seconds or loads a WAV, with start/end markers, one-shot/loop, CV-only transpose, real S&H input, and Melody/Harmony/Groove pitch and gate extraction. FREEZE captures one loop cycle as a CV template (up to 8 bars) that plays back in sync with the sample, with a note corrector and temporal snap.
 
 ## Build
 
