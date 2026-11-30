@@ -40,7 +40,7 @@ static constexpr float SG_PITCH_YIN_FALLBACK = 0.25f;
 // must actually correlate with itself. Rejects noise that happens to produce a
 // low YIN minimum.
 static constexpr float SG_PITCH_MIN_CORRELATION = 0.35f;
-static constexpr float SG_PITCH_MIN_HZ = 60.f;
+static constexpr float SG_PITCH_MIN_HZ = 30.f;
 static constexpr float SG_PITCH_MAX_HZ = 3000.f;
 
 // Human-readable sync length. 4 beats = 1 bar in 4/4.
@@ -993,6 +993,27 @@ struct SampleGate : Module {
 		float correlation = acf / std::sqrt(e1 * e2 + 1e-12f);
 		if (correlation < SG_PITCH_MIN_CORRELATION)
 			return false;
+
+		// YIN can lock onto 2x/4x the true period on harmonic material,
+		// putting the note one or two octaves too low. If half the period
+		// correlates noticeably better, climb to that octave.
+		for (int guard = 0; guard < 2; guard++) {
+			if (tau <= minLag * 2)
+				break;
+			int half = tau / 2;
+			if (half < minLag)
+				break;
+			float eh1 = ePrefix[len - half];
+			float eh2 = ePrefix[len] - ePrefix[half];
+			float acfh = pitchFftAcf_[half] * fftScale;
+			float corrHalf = acfh / std::sqrt(eh1 * eh2 + 1e-12f);
+			if (corrHalf > correlation + 0.08f && corrHalf >= SG_PITCH_MIN_CORRELATION) {
+				tau = half;
+				correlation = corrHalf;
+			} else {
+				break;
+			}
+		}
 
 		// Parabolic interpolation around the integer period.
 		float period = (float)tau;
@@ -2015,6 +2036,11 @@ struct SampleGateEditor : Widget {
 		nvgFontSize(vg, 6.f);
 		nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
 		nvgText(vg, 4.f, 3.f, module_->templateSnapSemitones_ ? "SNAP" : "FREE", NULL);
+		char status[40];
+		snprintf(status, sizeof(status), "%d n / %d b %s", notes(), bars(),
+			module_->templateCycleActive_ ? "REC" : "");
+		nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_TOP);
+		nvgText(vg, box.size.x - 4.f, 3.f, status, NULL);
 		nvgRestore(vg);
 	}
 
