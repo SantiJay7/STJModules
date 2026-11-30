@@ -1193,8 +1193,10 @@ struct SampleGate : Module {
 		bool freezeJustOn = freeze && !freezeWasOn_;
 		bool freezeJustOff = !freeze && freezeWasOn_;
 		if (freezeJustOn) {
-			// If a cycle is in progress, close it at END and publish it.
-			endTemplateCycle();
+			// If a cycle with notes is in progress, close it at END and
+			// publish it; otherwise keep the last complete cycle.
+			if (templateCycleActive_ && recordNoteCount_ > 0)
+				endTemplateCycle();
 		}
 		if (freezeJustOff) {
 			// Back to live conversion: start recording the next cycle.
@@ -1249,7 +1251,7 @@ struct SampleGate : Module {
 					outL = sl * 5.f;
 					outR = sr * 5.f;
 					pos_ = stretcher_.position();
-					if (pos_ < prevPos) {
+					if (!freeze && pos_ < prevPos) {
 						endTemplateCycle();
 						beginTemplateCycle();
 					}
@@ -1282,12 +1284,14 @@ struct SampleGate : Module {
 				if (rate > 64.0) rate = 64.0;
 				pos_ += rate;
 				if (pos_ >= (double)e) {
-					endTemplateCycle();
+					if (!freeze)
+						endTemplateCycle();
 					if (doLoop) {
 						double span = (double)(e - s);
 						if (span < 1.0) span = 1.0;
 						pos_ = (double)s + std::fmod(pos_ - (double)s, span);
-						beginTemplateCycle();
+						if (!freeze)
+							beginTemplateCycle();
 					} else {
 						playing_ = false;
 						pos_ = (double)s;
