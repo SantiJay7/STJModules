@@ -9,7 +9,7 @@
   "sourceUrl": "https://github.com/SantiJay7/STJModules",
   "pluginUrl": "https://github.com/SantiJay7/STJModules",
   "manualUrl": "https://github.com/SantiJay7/STJModules",
-  "description": "STJ: Balatube modal percussion (balafon bar ↔ PVC tube) and Wizar Matrix keyboard mapper (46 assignable keys)",
+  "description": "STJ: Balatube modal percussion (balafon bar ↔ PVC tube), Membrane morphing modal drum, and Wizar Matrix keyboard mapper (46 assignable keys).",
   "modules": [
     {
       "slug": "Balatube",
@@ -39,8 +39,7 @@
         "Percussion",
         "Drum",
         "Physical modeling",
-        "Polyphonic",
-        "Organic"
+        "Polyphonic"
       ]
     }
   ]
