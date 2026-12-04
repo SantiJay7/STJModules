@@ -1473,8 +1473,10 @@ struct SampleGate : Module {
 		}
 		// Re-arm only once the attack has settled. With just a timed cooldown
 		// the same attack fires again ~30 ms later (fast envelope still well
-		// above the slow one), splitting every note into two.
-		if (fastEnv_ < slowEnv_ * 1.5f + 0.002f)
+		// above the slow one), splitting every note into two. The hysteresis is
+		// deliberately strict so organic sustained notes with a noisy envelope
+		// do not re-trigger either.
+		if (fastEnv_ < slowEnv_ * 1.10f + 0.0015f)
 			onsetArmed_ = true;
 		bool onset = false;
 		if (onsetArmed_ && grooveCooldown_ <= 0.f && fastEnv_ > 0.008f && fastEnv_ > slowEnv_ * 2.0f + 0.004f) {
