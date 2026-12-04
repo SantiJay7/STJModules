@@ -3,6 +3,7 @@
 #include <osdialog.h>
 #include <dsp/digital.hpp>
 #include <dsp/fft.hpp>
+#include <ui/Slider.hpp>
 #include <GLFW/glfw3.h>
 #include <cmath>
 #include <cstdint>
@@ -236,6 +237,14 @@ struct SampleGate : Module {
 	// Gate/CV converter output gate length. 0 = envelope follow, >0 = fixed
 	// trigger/gate duration in seconds.
 	float gateDuration_ = 0.012f;
+
+	// Detection sensitivity, 0..100 %. Defaults match the original behavior.
+	float onsetSensitivity_ = 50.f;
+	float pitchStability_ = 50.f;
+	float onsetRatio() { return 3.0f - 2.0f * (onsetSensitivity_ / 100.f); }
+	float onsetLevel() { return 0.012f - 0.008f * (onsetSensitivity_ / 100.f); }
+	float onsetRearmRatio() { return 1.30f - 0.40f * (onsetSensitivity_ / 100.f); }
+	float pitchDeadband() { return 0.02f + 0.06f * (pitchStability_ / 100.f); }
 
 	SampleGate() {
 		config(NUM_PARAMS, NUM_INPUTS, NUM_OUTPUTS, NUM_LIGHTS);
@@ -1480,11 +1489,12 @@ struct SampleGate : Module {
 		// the same attack fires again ~30 ms later (fast envelope still well
 		// above the slow one), splitting every note into two. The hysteresis is
 		// deliberately strict so organic sustained notes with a noisy envelope
-		// do not re-trigger either.
-		if (fastEnv_ < slowEnv_ * 1.10f + 0.0015f)
+		// do not re-trigger either. Onset sensitivity trades retriggering
+		// against how easily new attacks are accepted.
+		if (fastEnv_ < slowEnv_ * onsetRearmRatio() + 0.0015f)
 			onsetArmed_ = true;
 		bool onset = false;
-		if (onsetArmed_ && grooveCooldown_ <= 0.f && fastEnv_ > 0.008f && fastEnv_ > slowEnv_ * 2.0f + 0.004f) {
+		if (onsetArmed_ && grooveCooldown_ <= 0.f && fastEnv_ > onsetLevel() && fastEnv_ > slowEnv_ * onsetRatio() + 0.004f) {
 			onset = true;
 			onsetArmed_ = false;
 			grooveCooldown_ = 0.030f;
@@ -1575,7 +1585,7 @@ struct SampleGate : Module {
 			// are ignored so waveform oscillation is not read as a new note,
 			// while real intervals jump immediately.
 			float diff = est - pitchTarget_;
-			bool pitchChanged = fabsf(diff) > SG_PITCH_DEADBAND;
+			bool pitchChanged = fabsf(diff) > pitchDeadband();
 			if (pitchChanged)
 				pitchTarget_ = est;
 			est = pitchTarget_;
@@ -1764,6 +1774,8 @@ struct SampleGate : Module {
 		json_object_set_new(rootJ, "gateDuration", json_real(gateDuration_));
 		json_object_set_new(rootJ, "chordVoices", json_integer(chordVoices_));
 		json_object_set_new(rootJ, "pitchResponse", json_integer(pitchResponse_));
+		json_object_set_new(rootJ, "onsetSensitivity", json_real(onsetSensitivity_));
+		json_object_set_new(rootJ, "pitchStability", json_real(pitchStability_));
 		json_object_set_new(rootJ, "templateSnapSemitones", json_boolean(templateSnapSemitones_));
 		json_object_set_new(rootJ, "templateSnapBeats", json_real(templateSnapBeats_));
 		if (templateValid_ && templateNoteCount_ > 0) {
@@ -1825,6 +1837,12 @@ struct SampleGate : Module {
 		json_t* pitchResponseJ = json_object_get(rootJ, "pitchResponse");
 		if (pitchResponseJ)
 			pitchResponse_ = clamp((int)json_integer_value(pitchResponseJ), 0, 2);
+		json_t* onsetSensJ = json_object_get(rootJ, "onsetSensitivity");
+		if (onsetSensJ)
+			onsetSensitivity_ = clampF((float)json_real_value(onsetSensJ), 0.f, 100.f);
+		json_t* pitchStabJ = json_object_get(rootJ, "pitchStability");
+		if (pitchStabJ)
+			pitchStability_ = clampF((float)json_real_value(pitchStabJ), 0.f, 100.f);
 		json_t* snapJ = json_object_get(rootJ, "templateSnapSemitones");
 		if (snapJ)
 			templateSnapSemitones_ = json_boolean_value(snapJ);
@@ -2362,6 +2380,43 @@ struct SampleGateEditor : Widget {
 		e.consume(this);
 	}
 };
+// Float quantity used by the context-menu sliders.
+struct SGFloatQuantity : Quantity {
+	float* value;
+	float minV, maxV, defV;
+	std::string label, unit;
+	SGFloatQuantity(float* v, float mn, float mx, float def, const std::string& l, const std::string& u)
+		: value(v), minV(mn), maxV(mx), defV(def), label(l), unit(u) {}
+	void setValue(float v) override { *value = clamp(v, minV, maxV); }
+	float getValue() override { return *value; }
+	float getMinValue() override { return minV; }
+	float getMaxValue() override { return maxV; }
+	float getDefaultValue() override { return defV; }
+	std::string getLabel() override { return label; }
+	std::string getUnit() override { return unit; }
+	int getDisplayPrecision() override { return 0; }
+};
+
+// A menu row with a label on the left and a draggable slider on the right.
+struct SGMenuSlider : ui::MenuItem {
+	Quantity* q;
+	explicit SGMenuSlider(Quantity* q) : q(q) {
+		box.size = Vec(220.f, 20.f);
+		text = q->getLabel();
+		ui::Slider* s = new ui::Slider;
+		s->quantity = q;
+		s->box.pos = Vec(105.f, 2.f);
+		s->box.size = Vec(105.f, 16.f);
+		addChild(s);
+	}
+	~SGMenuSlider() { delete q; }
+	void draw(const DrawArgs& args) override {
+		ui::MenuItem::draw(args);
+		for (Widget* child : children)
+			drawChild(child, args);
+	}
+};
+
 struct SampleGateWidget : ModuleWidget {
 	SampleGate* module_ = NULL;
 	SampleGateEditor* editor_ = NULL;
@@ -2964,6 +3019,8 @@ struct SampleGateWidget : ModuleWidget {
 						[=]() { m->pitchResponse_ = v; }));
 				}
 			}));
+			menu->addChild(new SGMenuSlider(new SGFloatQuantity(&m->onsetSensitivity_, 0.f, 100.f, 50.f, "Onset sensitivity", "%")));
+			menu->addChild(new SGMenuSlider(new SGFloatQuantity(&m->pitchStability_, 0.f, 100.f, 50.f, "Pitch stability", "%")));
 
 			menu->addChild(new ui::MenuSeparator);
 			menu->addChild(createMenuLabel("CV Template"));

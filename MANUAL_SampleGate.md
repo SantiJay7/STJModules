@@ -149,6 +149,14 @@ to semitones** and **Snap note start** (Free, 1 bar, 1/2, 1/4, 1/8, 1/16,
   **Stable** (median of 5 estimates) rejects more octave errors, **Balanced**
   (4) is the middle ground, and **Fast** (3) follows short octave jumps and
   quick plucks better but can let more octave errors through on noisy timbres.
+- **Onset sensitivity** (context-menu slider, 0–100 %) controls how easily new
+  attacks are detected and how quickly the detector re-arms. Lower values
+  reduce micro-repetitions on organic/sustained material; higher values capture
+  more onsets on plucks and fast passages. Default 50 %.
+- **Pitch stability** (context-menu slider, 0–100 %) sets the pitch deadband:
+  higher values ignore small pitch fluctuations (vibrato, waveform noise) and
+  reduce note fragmentation; lower values follow small intervals and legato
+  more closely. Default 50 %.
 - Sustained low notes (e.g. bass) are tracked too: the window resolves sub-94 Hz
   fundamentals and small (four-semitone) pitch moves.
 - Use Groove with drum loops or percussive material.
