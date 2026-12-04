@@ -42,6 +42,10 @@ static constexpr float SG_PITCH_YIN_FALLBACK = 0.25f;
 static constexpr float SG_PITCH_MIN_CORRELATION = 0.35f;
 static constexpr float SG_PITCH_MIN_HZ = 30.f;
 static constexpr float SG_PITCH_MAX_HZ = 3000.f;
+// Time given to the pitch estimator to settle on a new note before its pitch
+// is committed to the CV template. The YIN window is ~85 ms and the median
+// history needs a few updates, so 120 ms covers the transition.
+static constexpr float SG_RECORD_PITCH_SETTLE = 0.12f;
 
 // Human-readable sync length. 4 beats = 1 bar in 4/4.
 static std::string sgSyncLengthName(int beats) {
@@ -161,6 +165,9 @@ struct SampleGate : Module {
 	NoteEvent recordNotes_[SG_MAX_TEMPLATE_NOTES];
 	int recordNoteCount_ = 0;
 	int recordOpenNote_ = -1;
+	// Age of the open note in seconds. The pitch is allowed to settle for the
+	// first fraction of the note before it is committed to the template.
+	float recordNoteAge_ = 0.f;
 	bool templateCycleActive_ = false;
 	// FREEZE arms a capture: the next full cycle is recorded and then frozen.
 	bool freezeArmed_ = false;
@@ -423,6 +430,7 @@ struct SampleGate : Module {
 		templateBars_ = computeTemplateBars();
 		recordNoteCount_ = 0;
 		recordOpenNote_ = -1;
+		recordNoteAge_ = 0.f;
 		templateCycleActive_ = true;
 	}
 
@@ -439,6 +447,9 @@ struct SampleGate : Module {
 		if (recordOpenNote_ < 0)
 			return;
 		NoteEvent& ev = recordNotes_[recordOpenNote_];
+		// Do not re-read the pitch here: at the next onset the estimator is
+		// already transitioning. The settle updates in process() keep the last
+		// good estimate of this note.
 		ev.duration = std::max(0.f, (float)(loopPhase(pos) - (double)ev.start));
 		if (ev.gateEnd <= 0.f)
 			ev.gateEnd = ev.start + ev.duration;
@@ -463,6 +474,7 @@ struct SampleGate : Module {
 		else
 			ev.gateEnd = 0.f;
 		recordOpenNote_ = recordNoteCount_ - 1;
+		recordNoteAge_ = 0.f;
 	}
 
 	// Finish the cycle at END: close the last note and publish it as the
@@ -475,11 +487,15 @@ struct SampleGate : Module {
 		closeRecordNote((double)endFrameClamped());
 		templateCycleActive_ = false;
 		recordOpenNote_ = -1;
+		// Drop ghost micro-notes from detector noise. The threshold is in
+		// milliseconds, not a loop fraction, so it behaves the same in short
+		// and long loops. 5 ms is far below any musical note.
+		double loopSec = regionSeconds();
+		float minDur = loopSec > 0.0 ? (float)(0.005 / loopSec) : 0.0001f;
+		minDur = clampF(minDur, 0.0001f, 0.01f);
 		int n = 0;
 		for (int i = 0; i < recordNoteCount_; i++) {
-			// Drop only zero-length artifacts from a double onset. Use a very
-			// small fraction so short notes survive even in long loops.
-			if (recordNotes_[i].duration <= 0.0001f)
+			if (recordNotes_[i].duration <= minDur)
 				continue;
 			template_[n++] = recordNotes_[i];
 		}
@@ -1627,6 +1643,15 @@ struct SampleGate : Module {
 				beginTemplateCycle();
 			if (templateCycleActive_ && noteStart)
 				recordTemplateOnset(pos_, pitchTarget_);
+			// The onset time is exact, but the pitch estimator still hears the
+			// previous note at that moment. Keep updating the open note's pitch
+			// for a short settle window so the template stores the new note and
+			// not the transition.
+			if (recordOpenNote_ >= 0) {
+				recordNoteAge_ += dt;
+				if (recordNoteAge_ < SG_RECORD_PITCH_SETTLE && pitchHistCount_ > 0)
+					recordNotes_[recordOpenNote_].pitch = pitchEst();
+			}
 		}
 	} else {
 		// Template playback: freeze replaces the live converter with the
