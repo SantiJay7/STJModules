@@ -173,6 +173,7 @@ struct SampleGate : Module {
 	// 1 = accepted, 2 = rejected. Reset on each loop wrap.
 	uint8_t templateNoteState_[SG_MAX_TEMPLATE_NOTES] = {};
 	float grooveCooldown_ = 0.f;
+	bool onsetArmed_ = true;
 	float grooveGateTimer_ = 0.f;
 	float retrigGap_ = 0.f;
 	float harmonyLockout_ = 0.f;
@@ -369,6 +370,7 @@ struct SampleGate : Module {
 	void resetConverter() {
 		convEnv_ = fastEnv_ = slowEnv_ = 0.f;
 		grooveCooldown_ = 0.f;
+		onsetArmed_ = true;
 		grooveGateTimer_ = 0.f;
 		retrigGap_ = 0.f;
 		harmonyLockout_ = 0.f;
@@ -463,32 +465,10 @@ struct SampleGate : Module {
 		recordOpenNote_ = recordNoteCount_ - 1;
 	}
 
-	// Merge consecutive notes with the same pitch that are separated by
-	// tiny gaps or are spurious splits of a single sustained note.
-	void mergeTemplateNotes() {
-		int n = 0;
-		for (int i = 0; i < templateNoteCount_; i++) {
-			if (n > 0) {
-				NoteEvent& prev = template_[n - 1];
-				const NoteEvent& cur = template_[i];
-				bool samePitch = fabsf(prev.pitch - cur.pitch) < 0.02f;
-				bool close = cur.start - (prev.start + prev.duration) < 0.01f;
-				if (samePitch && close) {
-					float end = std::max(prev.start + prev.duration, cur.start + cur.duration);
-					prev.duration = end - prev.start;
-					prev.gateEnd = std::max(prev.gateEnd, cur.gateEnd);
-					continue;
-				}
-			}
-			if (n != i)
-				template_[n] = template_[i];
-			n++;
-		}
-		templateNoteCount_ = n;
-	}
-
 	// Finish the cycle at END: close the last note and publish it as the
-	// template that FREEZE will play back.
+	// template that FREEZE will play back. Every note start produced by the
+	// live converter is kept: repeated notes at the same pitch must not be
+	// merged, because the live gate re-triggers on each of them.
 	void endTemplateCycle() {
 		if (!templateCycleActive_)
 			return;
@@ -497,19 +477,27 @@ struct SampleGate : Module {
 		recordOpenNote_ = -1;
 		int n = 0;
 		for (int i = 0; i < recordNoteCount_; i++) {
-			if (recordNotes_[i].duration <= 0.001f)
+			// Drop only zero-length artifacts from a double onset. Use a very
+			// small fraction so short notes survive even in long loops.
+			if (recordNotes_[i].duration <= 0.0001f)
 				continue;
 			template_[n++] = recordNotes_[i];
 		}
 		templateNoteCount_ = n;
-		mergeTemplateNotes();
+		// Gates must never overlap the next onset. If the configured gate is
+		// longer than the note spacing, clamp it to the next note start so the
+		// playback re-triggers exactly where the live converter did.
+		for (int i = 0; i < templateNoteCount_; i++) {
+			float nextStart = (i + 1 < templateNoteCount_) ? template_[i + 1].start : 1.0f;
+			if (nextStart < template_[i].start)
+				nextStart = template_[i].start;
+			template_[i].duration = std::max(0.f, nextStart - template_[i].start);
+			if (template_[i].gateEnd > nextStart || template_[i].gateEnd <= template_[i].start)
+				template_[i].gateEnd = nextStart;
+		}
 		templateValid_ = templateNoteCount_ > 0;
 		templatePhase_ = 0.0;
 		templatePrevGate_ = false;
-		DEBUG("endTemplateCycle: %d notes, bars=%d", templateNoteCount_, templateBars_);
-		for (int i = 0; i < templateNoteCount_; i++)
-			DEBUG("  note %d: start=%.4f dur=%.4f pitch=%.3f", i,
-				template_[i].start, template_[i].duration, template_[i].pitch);
 	}
 
 	// Called when playback reaches END. With FREEZE off it publishes the
@@ -1460,11 +1448,22 @@ struct SampleGate : Module {
 					stableChordVoct_[i] = chordVoct_[i];
 			}
 		}
+		// Re-arm only once the attack has settled. With just a timed cooldown
+		// the same attack fires again ~30 ms later (fast envelope still well
+		// above the slow one), splitting every note into two.
+		if (fastEnv_ < slowEnv_ * 1.5f + 0.002f)
+			onsetArmed_ = true;
 		bool onset = false;
-		if (grooveCooldown_ <= 0.f && fastEnv_ > 0.008f && fastEnv_ > slowEnv_ * 2.0f + 0.004f) {
+		if (onsetArmed_ && grooveCooldown_ <= 0.f && fastEnv_ > 0.008f && fastEnv_ > slowEnv_ * 2.0f + 0.004f) {
 			onset = true;
+			onsetArmed_ = false;
 			grooveCooldown_ = 0.030f;
 		}
+		// Set by the converter whenever a new note is articulated. The template
+		// recorder uses this instead of the raw onset so it captures exactly
+		// what the live gate plays, including legato pitch changes in Envelope
+		// mode and onsets that have no valid pitch estimate yet.
+		bool noteStart = false;
 
 		float prob = clampF(params[PROB_PARAM].getValue(), 0.f, 1.f);
 		float gateDur = gateDuration_ > 0.f ? gateDuration_ : 0.012f;
@@ -1482,6 +1481,8 @@ struct SampleGate : Module {
 
 		if (mode == 2) {
 			// GROOVE: hold the last detected pitch and emit gates on onsets.
+			if (onset)
+				noteStart = true;
 			if (onset && pitchHistCount_ > 0) {
 				pitchTarget_ = est;
 				pitchTargetSet_ = true;
@@ -1515,6 +1516,7 @@ struct SampleGate : Module {
 					stableChordVoct_[i] = chordVoct_[i];
 			}
 			if (onset && harmonyLockout_ <= 0.f) {
+				noteStart = true;
 				if (chordCount_ > 0) {
 					// Commit only the 2 most stable voices at onset to avoid
 					// stale-window octave/harmonic artifacts; the refresh fills
@@ -1574,6 +1576,9 @@ struct SampleGate : Module {
 						}
 					}
 				} else if (active && !gateBlocked_) {
+					// A slow attack can open the gate without a transient; that
+					// is still a note start and must be captured.
+					noteStart = true;
 					if (random01() < prob) {
 						gateOpen_ = true;
 						gateHold_ = 0.06f;
@@ -1585,13 +1590,19 @@ struct SampleGate : Module {
 				}
 				gate = gateOpen_;
 				bool noteChange = onset || (pitchChanged && pitchHistCount_ > 0);
-				if (noteChange && wasOpen && gateOpen_)
+				if (noteChange && wasOpen && gateOpen_) {
+					// Re-articulation while the gate is open (new onset or a
+					// legato pitch change). The live gate re-triggers here.
+					noteStart = true;
 					retrigGap_ = 0.005f;
+				}
 				if (retrigGap_ > 0.f) {
 					retrigGap_ -= dt;
 					gate = false;
 				}
 			} else {
+				if (onset)
+					noteStart = true;
 				if (onset && random01() < prob)
 					grooveGateTimer_ = gateDur;
 				if (grooveGateTimer_ > 0.f) {
@@ -1609,11 +1620,12 @@ struct SampleGate : Module {
 
 		// Record note events from the live conversion, one START->END cycle.
 		// While FREEZE is armed the capture only starts on the next wrap, so
-		// a partially played cycle is never recorded.
+		// a partially played cycle is never recorded. noteStart mirrors the
+		// live note articulation, so the template contains what was heard.
 		if (playing_ && !samples_.empty() && !templateFrozen_) {
 			if (!templateCycleActive_ && !paramOn(FREEZE_PARAM))
 				beginTemplateCycle();
-			if (templateCycleActive_ && onset && pitchHistCount_ > 0)
+			if (templateCycleActive_ && noteStart)
 				recordTemplateOnset(pos_, pitchTarget_);
 		}
 	} else {
@@ -1635,7 +1647,11 @@ struct SampleGate : Module {
 			float notePitch = 0.f;
 			for (int i = 0; i < templateNoteCount_; i++) {
 				const NoteEvent& ev = template_[i];
-				if (phase >= ev.start && phase < ev.gateEnd) {
+				// Never let a gate overlap the next onset, even after manual
+				// edits or when loading an older patch.
+				float nextStart = (i + 1 < templateNoteCount_) ? template_[i + 1].start : 1.0f;
+				float gateEnd = std::min(ev.gateEnd, nextStart);
+				if (phase >= ev.start && phase < gateEnd) {
 					if (templateNoteState_[i] == 0)
 						templateNoteState_[i] = (random01() < prob) ? 1 : 2;
 					if (templateNoteState_[i] == 1) {
@@ -2234,7 +2250,9 @@ struct SampleGateEditor : Widget {
 			float end = xToPhase(p.x);
 			ev.duration = std::max(0.001f, end - ev.start);
 		} else if (dragMode_ == 3) {
-			ev.gateEnd = clampF(xToPhase(p.x), ev.start + 0.001f, 1.f);
+			float nextStart = (dragNote_ + 1 < notes()) ? module_->template_[dragNote_ + 1].start : 1.f;
+			float hi = std::max(ev.start + 0.001f, nextStart);
+			ev.gateEnd = clampF(xToPhase(p.x), ev.start + 0.001f, hi);
 		}
 		e.consume(this);
 	}
