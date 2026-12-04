@@ -111,6 +111,9 @@ struct SampleGate : Module {
 	float pitchHist_[SG_PITCH_HISTORY] = {};
 	int pitchHistPos_ = 0;
 	int pitchHistCount_ = 0;
+	// Pitch response: 0 = Stable (median of 5), 1 = Balanced (4), 2 = Fast (3).
+	// Faster follows short octave jumps, stable rejects more octave errors.
+	int pitchResponse_ = 0;
 
 	// Ring buffer for the pitch estimator, updated at a much lower rate than
 	// the audio process loop.
@@ -561,9 +564,11 @@ struct SampleGate : Module {
 	float pitchEst() {
 		if (pitchHistCount_ <= 0) return 0.f;
 		float vals[SG_PITCH_HISTORY];
-		int count = std::min(pitchHistCount_, SG_PITCH_HISTORY);
+		int want = pitchResponse_ == 2 ? 3 : (pitchResponse_ == 1 ? 4 : 5);
+		int count = std::min(pitchHistCount_, want);
+		// Take the most recent estimates in ring order.
 		for (int i = 0; i < count; i++)
-			vals[i] = pitchHist_[i];
+			vals[i] = pitchHist_[(pitchHistPos_ - count + i + SG_PITCH_HISTORY) % SG_PITCH_HISTORY];
 		// Small fixed-size insertion sort; also avoids optimizer warnings
 		// from std::sort's unguarded internals on a five-element array.
 		for (int i = 1; i < count; i++) {
@@ -1758,6 +1763,7 @@ struct SampleGate : Module {
 		json_object_set_new(rootJ, "stretchMode", json_integer(stretchMode_));
 		json_object_set_new(rootJ, "gateDuration", json_real(gateDuration_));
 		json_object_set_new(rootJ, "chordVoices", json_integer(chordVoices_));
+		json_object_set_new(rootJ, "pitchResponse", json_integer(pitchResponse_));
 		json_object_set_new(rootJ, "templateSnapSemitones", json_boolean(templateSnapSemitones_));
 		json_object_set_new(rootJ, "templateSnapBeats", json_real(templateSnapBeats_));
 		if (templateValid_ && templateNoteCount_ > 0) {
@@ -1816,6 +1822,9 @@ struct SampleGate : Module {
 			int v = (int)json_integer_value(chordVoicesJ);
 			chordVoices_ = std::max(1, std::min(v, SG_MAX_CHORD_VOICES));
 		}
+		json_t* pitchResponseJ = json_object_get(rootJ, "pitchResponse");
+		if (pitchResponseJ)
+			pitchResponse_ = clamp((int)json_integer_value(pitchResponseJ), 0, 2);
 		json_t* snapJ = json_object_get(rootJ, "templateSnapSemitones");
 		if (snapJ)
 			templateSnapSemitones_ = json_boolean_value(snapJ);
@@ -2842,6 +2851,15 @@ struct SampleGateWidget : ModuleWidget {
 		return string::f("%g s", d);
 	}
 
+	std::string pitchResponseText() {
+		if (!module_) return "";
+		switch (module_->pitchResponse_) {
+			case 2: return "Fast";
+			case 1: return "Balanced";
+			default: return "Stable";
+		}
+	}
+
 	void applyStretchMode(int mode) {
 		if (module_) {
 			// PHASE_VOCODER is intentionally disabled in the menu.
@@ -2936,6 +2954,14 @@ struct SampleGateWidget : ModuleWidget {
 					menu->addChild(createCheckMenuItem(string::f("%d voice%s", v, v == 1 ? "" : "s"), "",
 						[=]() { return m->chordVoices_ == v; },
 						[=]() { m->chordVoices_ = v; }));
+				}
+			}));
+			menu->addChild(createSubmenuItem("Pitch response", pitchResponseText(), [=](ui::Menu* menu) {
+				const char* names[3] = {"Stable", "Balanced", "Fast"};
+				for (int v = 0; v < 3; v++) {
+					menu->addChild(createCheckMenuItem(names[v], "",
+						[=]() { return m->pitchResponse_ == v; },
+						[=]() { m->pitchResponse_ = v; }));
 				}
 			}));
 

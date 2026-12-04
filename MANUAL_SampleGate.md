@@ -145,6 +145,10 @@ to semitones** and **Snap note start** (Free, 1 bar, 1/2, 1/4, 1/8, 1/16,
 - The pitch detector uses YIN over a 4096-sample window (FFT-accelerated), so
   harmonic-rich instruments and sustained low notes track more reliably than
   with plain autocorrelation.
+- **Pitch response** (context menu) trades tracking speed against stability:
+  **Stable** (median of 5 estimates) rejects more octave errors, **Balanced**
+  (4) is the middle ground, and **Fast** (3) follows short octave jumps and
+  quick plucks better but can let more octave errors through on noisy timbres.
 - Sustained low notes (e.g. bass) are tracked too: the window resolves sub-94 Hz
   fundamentals and small (four-semitone) pitch moves.
 - Use Groove with drum loops or percussive material.
