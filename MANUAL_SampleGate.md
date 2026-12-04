@@ -145,18 +145,15 @@ to semitones** and **Snap note start** (Free, 1 bar, 1/2, 1/4, 1/8, 1/16,
 - The pitch detector uses YIN over a 4096-sample window (FFT-accelerated), so
   harmonic-rich instruments and sustained low notes track more reliably than
   with plain autocorrelation.
-- **Pitch response** (context menu) trades tracking speed against stability:
-  **Stable** (median of 5 estimates) rejects more octave errors, **Balanced**
-  (4) is the middle ground, and **Fast** (3) follows short octave jumps and
-  quick plucks better but can let more octave errors through on noisy timbres.
-- **Onset sensitivity** (context-menu slider, 0–100 %) controls how easily new
-  attacks are detected and how quickly the detector re-arms. Lower values
-  reduce micro-repetitions on organic/sustained material; higher values capture
-  more onsets on plucks and fast passages. Default 50 %.
-- **Pitch stability** (context-menu slider, 0–100 %) sets the pitch deadband:
-  higher values ignore small pitch fluctuations (vibrato, waveform noise) and
-  reduce note fragmentation; lower values follow small intervals and legato
-  more closely. Default 50 %.
+- **Gate duration** (context-menu slider) sets the output gate length, from
+  **Envelope** follow at the far left to 2 s at the right. The range is
+  logarithmic, so the short trigger and pluck lengths keep useful resolution.
+  Double-click the slider to reset it to the default 12 ms trigger.
+- **Pitch sensitivity** (context-menu slider, 0–100 %) trades tracking speed
+  against stability: low values use a median of 5 estimates and reject more
+  octave errors; high values use fewer estimates and follow short octave jumps
+  and quick plucks better, at the cost of letting more octave errors through on
+  noisy timbres. Default 0 % (Stable).
 - Sustained low notes (e.g. bass) are tracked too: the window resolves sub-94 Hz
   fundamentals and small (four-semitone) pitch moves.
 - Use Groove with drum loops or percussive material.

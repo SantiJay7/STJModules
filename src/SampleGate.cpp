@@ -112,9 +112,6 @@ struct SampleGate : Module {
 	float pitchHist_[SG_PITCH_HISTORY] = {};
 	int pitchHistPos_ = 0;
 	int pitchHistCount_ = 0;
-	// Pitch response: 0 = Stable (median of 5), 1 = Balanced (4), 2 = Fast (3).
-	// Faster follows short octave jumps, stable rejects more octave errors.
-	int pitchResponse_ = 0;
 
 	// Ring buffer for the pitch estimator, updated at a much lower rate than
 	// the audio process loop.
@@ -238,13 +235,12 @@ struct SampleGate : Module {
 	// trigger/gate duration in seconds.
 	float gateDuration_ = 0.012f;
 
-	// Detection sensitivity, 0..100 %. Defaults match the original behavior.
-	float onsetSensitivity_ = 50.f;
-	float pitchStability_ = 50.f;
-	float onsetRatio() { return 3.0f - 2.0f * (onsetSensitivity_ / 100.f); }
-	float onsetLevel() { return 0.012f - 0.008f * (onsetSensitivity_ / 100.f); }
-	float onsetRearmRatio() { return 1.30f - 0.40f * (onsetSensitivity_ / 100.f); }
-	float pitchDeadband() { return 0.02f + 0.06f * (pitchStability_ / 100.f); }
+	// Pitch sensitivity, 0..100 %. 0 = Stable (median of 5), 100 = Fast (1).
+	float pitchSensitivity_ = 0.f;
+	int pitchHistoryLen() {
+		int n = 5 - (int)std::floor(pitchSensitivity_ / 25.f);
+		return clamp(n, 1, 5);
+	}
 
 	SampleGate() {
 		config(NUM_PARAMS, NUM_INPUTS, NUM_OUTPUTS, NUM_LIGHTS);
@@ -573,8 +569,7 @@ struct SampleGate : Module {
 	float pitchEst() {
 		if (pitchHistCount_ <= 0) return 0.f;
 		float vals[SG_PITCH_HISTORY];
-		int want = pitchResponse_ == 2 ? 3 : (pitchResponse_ == 1 ? 4 : 5);
-		int count = std::min(pitchHistCount_, want);
+		int count = std::min(pitchHistCount_, pitchHistoryLen());
 		// Take the most recent estimates in ring order.
 		for (int i = 0; i < count; i++)
 			vals[i] = pitchHist_[(pitchHistPos_ - count + i + SG_PITCH_HISTORY) % SG_PITCH_HISTORY];
@@ -1489,12 +1484,11 @@ struct SampleGate : Module {
 		// the same attack fires again ~30 ms later (fast envelope still well
 		// above the slow one), splitting every note into two. The hysteresis is
 		// deliberately strict so organic sustained notes with a noisy envelope
-		// do not re-trigger either. Onset sensitivity trades retriggering
-		// against how easily new attacks are accepted.
-		if (fastEnv_ < slowEnv_ * onsetRearmRatio() + 0.0015f)
+		// do not re-trigger either.
+		if (fastEnv_ < slowEnv_ * 1.10f + 0.0015f)
 			onsetArmed_ = true;
 		bool onset = false;
-		if (onsetArmed_ && grooveCooldown_ <= 0.f && fastEnv_ > onsetLevel() && fastEnv_ > slowEnv_ * onsetRatio() + 0.004f) {
+		if (onsetArmed_ && grooveCooldown_ <= 0.f && fastEnv_ > 0.008f && fastEnv_ > slowEnv_ * 2.0f + 0.004f) {
 			onset = true;
 			onsetArmed_ = false;
 			grooveCooldown_ = 0.030f;
@@ -1585,7 +1579,7 @@ struct SampleGate : Module {
 			// are ignored so waveform oscillation is not read as a new note,
 			// while real intervals jump immediately.
 			float diff = est - pitchTarget_;
-			bool pitchChanged = fabsf(diff) > pitchDeadband();
+			bool pitchChanged = fabsf(diff) > SG_PITCH_DEADBAND;
 			if (pitchChanged)
 				pitchTarget_ = est;
 			est = pitchTarget_;
@@ -1773,9 +1767,7 @@ struct SampleGate : Module {
 		json_object_set_new(rootJ, "stretchMode", json_integer(stretchMode_));
 		json_object_set_new(rootJ, "gateDuration", json_real(gateDuration_));
 		json_object_set_new(rootJ, "chordVoices", json_integer(chordVoices_));
-		json_object_set_new(rootJ, "pitchResponse", json_integer(pitchResponse_));
-		json_object_set_new(rootJ, "onsetSensitivity", json_real(onsetSensitivity_));
-		json_object_set_new(rootJ, "pitchStability", json_real(pitchStability_));
+		json_object_set_new(rootJ, "pitchSensitivity", json_real(pitchSensitivity_));
 		json_object_set_new(rootJ, "templateSnapSemitones", json_boolean(templateSnapSemitones_));
 		json_object_set_new(rootJ, "templateSnapBeats", json_real(templateSnapBeats_));
 		if (templateValid_ && templateNoteCount_ > 0) {
@@ -1834,15 +1826,18 @@ struct SampleGate : Module {
 			int v = (int)json_integer_value(chordVoicesJ);
 			chordVoices_ = std::max(1, std::min(v, SG_MAX_CHORD_VOICES));
 		}
-		json_t* pitchResponseJ = json_object_get(rootJ, "pitchResponse");
-		if (pitchResponseJ)
-			pitchResponse_ = clamp((int)json_integer_value(pitchResponseJ), 0, 2);
-		json_t* onsetSensJ = json_object_get(rootJ, "onsetSensitivity");
-		if (onsetSensJ)
-			onsetSensitivity_ = clampF((float)json_real_value(onsetSensJ), 0.f, 100.f);
-		json_t* pitchStabJ = json_object_get(rootJ, "pitchStability");
-		if (pitchStabJ)
-			pitchStability_ = clampF((float)json_real_value(pitchStabJ), 0.f, 100.f);
+		json_t* pitchSensJ = json_object_get(rootJ, "pitchSensitivity");
+		if (pitchSensJ) {
+			pitchSensitivity_ = clampF((float)json_number_value(pitchSensJ), 0.f, 100.f);
+		}
+		else {
+			// Migrate the old three-position Pitch response setting.
+			json_t* pitchResponseJ = json_object_get(rootJ, "pitchResponse");
+			if (pitchResponseJ) {
+				int v = clamp((int)json_integer_value(pitchResponseJ), 0, 2);
+				pitchSensitivity_ = v == 2 ? 100.f : (v == 1 ? 50.f : 0.f);
+			}
+		}
 		json_t* snapJ = json_object_get(rootJ, "templateSnapSemitones");
 		if (snapJ)
 			templateSnapSemitones_ = json_boolean_value(snapJ);
@@ -2380,40 +2375,59 @@ struct SampleGateEditor : Widget {
 		e.consume(this);
 	}
 };
-// Float quantity used by the context-menu sliders.
+static const float SG_GATE_MIN_T = 0.005f;
+static const float SG_GATE_MAX_T = 2.f;
+static const float SG_GATE_ENV_ZONE = 0.02f;
+
+// Percentage quantity used by the Pitch sensitivity slider.
 struct SGFloatQuantity : Quantity {
 	float* value;
 	float minV, maxV, defV;
-	std::string label, unit;
-	SGFloatQuantity(float* v, float mn, float mx, float def, const std::string& l, const std::string& u)
-		: value(v), minV(mn), maxV(mx), defV(def), label(l), unit(u) {}
+	std::string label;
+	SGFloatQuantity(float* v, float mn, float mx, float def, const std::string& l)
+		: value(v), minV(mn), maxV(mx), defV(def), label(l) {}
 	void setValue(float v) override { *value = clamp(v, minV, maxV); }
 	float getValue() override { return *value; }
 	float getMinValue() override { return minV; }
 	float getMaxValue() override { return maxV; }
 	float getDefaultValue() override { return defV; }
 	std::string getLabel() override { return label; }
-	std::string getUnit() override { return unit; }
-	int getDisplayPrecision() override { return 0; }
+	std::string getUnit() override { return "%"; }
+	std::string getDisplayValueString() override { return string::f("%.0f", *value); }
 };
 
-// A menu row with a label on the left and a draggable slider on the right.
-struct SGMenuSlider : ui::MenuItem {
-	Quantity* q;
-	explicit SGMenuSlider(Quantity* q) : q(q) {
-		box.size = Vec(220.f, 20.f);
-		text = q->getLabel();
-		ui::Slider* s = new ui::Slider;
-		s->quantity = q;
-		s->box.pos = Vec(105.f, 2.f);
-		s->box.size = Vec(105.f, 16.f);
-		addChild(s);
+// Gate duration as a full-width slider. The far left is Envelope follow, then
+// 5 ms..2 s mapped logarithmically so short gates keep useful resolution.
+struct SGGateDurationQuantity : Quantity {
+	float* value;
+	explicit SGGateDurationQuantity(float* v) : value(v) {}
+	void setValue(float v) override {
+		v = clamp(v, 0.f, 1.f);
+		if (v < SG_GATE_ENV_ZONE) {
+			*value = 0.f;
+			return;
+		}
+		float u = (v - SG_GATE_ENV_ZONE) / (1.f - SG_GATE_ENV_ZONE);
+		*value = SG_GATE_MIN_T * powf(SG_GATE_MAX_T / SG_GATE_MIN_T, u);
 	}
-	~SGMenuSlider() { delete q; }
-	void draw(const DrawArgs& args) override {
-		ui::MenuItem::draw(args);
-		for (Widget* child : children)
-			drawChild(child, args);
+	float getValue() override {
+		if (*value <= 0.f)
+			return 0.f;
+		float t = clamp(*value, SG_GATE_MIN_T, SG_GATE_MAX_T);
+		float u = logf(t / SG_GATE_MIN_T) / logf(SG_GATE_MAX_T / SG_GATE_MIN_T);
+		return SG_GATE_ENV_ZONE + (1.f - SG_GATE_ENV_ZONE) * u;
+	}
+	float getMinValue() override { return 0.f; }
+	float getMaxValue() override { return 1.f; }
+	float getDefaultValue() override {
+		float u = logf(0.012f / SG_GATE_MIN_T) / logf(SG_GATE_MAX_T / SG_GATE_MIN_T);
+		return SG_GATE_ENV_ZONE + (1.f - SG_GATE_ENV_ZONE) * u;
+	}
+	std::string getLabel() override { return "Gate duration"; }
+	std::string getDisplayValueString() override {
+		if (*value <= 0.f) return "Envelope";
+		if (*value < 1.f) return string::f("%.0f ms", *value * 1000.f);
+		return string::f("%.2f s", *value);
 	}
 };
 
@@ -2898,23 +2912,6 @@ struct SampleGateWidget : ModuleWidget {
 		}
 	}
 
-	std::string gateDurationText() {
-		if (!module_) return "";
-		float d = module_->gateDuration_;
-		if (d <= 0.f) return "Envelope";
-		if (d < 1.f) return string::f("%g ms", d * 1000.f);
-		return string::f("%g s", d);
-	}
-
-	std::string pitchResponseText() {
-		if (!module_) return "";
-		switch (module_->pitchResponse_) {
-			case 2: return "Fast";
-			case 1: return "Balanced";
-			default: return "Stable";
-		}
-	}
-
 	void applyStretchMode(int mode) {
 		if (module_) {
 			// PHASE_VOCODER is intentionally disabled in the menu.
@@ -2984,26 +2981,18 @@ struct SampleGateWidget : ModuleWidget {
 				menu->addChild(createCheckMenuItem("Tonal (phase vocoder)", "",
 					[=]() { return m->stretchMode_ == SGStretcher::PHASE_VOCODER; }, [=]() { applyStretchMode(SGStretcher::PHASE_VOCODER); }, true, false));
 			}));
-			menu->addChild(createSubmenuItem("Gate duration", gateDurationText(), [=](ui::Menu* menu) {
-				struct GateDurOption { const char* label; float value; };
-				const GateDurOption opts[] = {
-					{"Trigger (12 ms)", 0.012f},
-					{"25 ms", 0.025f},
-					{"50 ms", 0.050f},
-					{"100 ms", 0.100f},
-					{"200 ms", 0.200f},
-					{"500 ms", 0.500f},
-					{"1 s", 1.0f},
-					{"2 s", 2.0f},
-					{"Envelope (Melody)", 0.f},
-				};
-				for (const auto& opt : opts) {
-					float v = opt.value;
-					menu->addChild(createCheckMenuItem(opt.label, "",
-						[=]() { return fabsf(m->gateDuration_ - v) < 0.0005f; },
-						[=]() { m->gateDuration_ = v; }));
-				}
-			}));
+			{
+				ui::Slider* sGate = new ui::Slider;
+				sGate->quantity = new SGGateDurationQuantity(&m->gateDuration_);
+				sGate->box.size.x = 220.f;
+				menu->addChild(sGate);
+			}
+			{
+				ui::Slider* sPitch = new ui::Slider;
+				sPitch->quantity = new SGFloatQuantity(&m->pitchSensitivity_, 0.f, 100.f, 0.f, "Pitch sensitivity");
+				sPitch->box.size.x = 220.f;
+				menu->addChild(sPitch);
+			}
 			menu->addChild(createSubmenuItem("Harmony voices", string::f("%d", m->chordVoices_), [=](ui::Menu* menu) {
 				for (int v = 1; v <= SampleGate::SG_MAX_CHORD_VOICES; v++) {
 					menu->addChild(createCheckMenuItem(string::f("%d voice%s", v, v == 1 ? "" : "s"), "",
@@ -3011,16 +3000,6 @@ struct SampleGateWidget : ModuleWidget {
 						[=]() { m->chordVoices_ = v; }));
 				}
 			}));
-			menu->addChild(createSubmenuItem("Pitch response", pitchResponseText(), [=](ui::Menu* menu) {
-				const char* names[3] = {"Stable", "Balanced", "Fast"};
-				for (int v = 0; v < 3; v++) {
-					menu->addChild(createCheckMenuItem(names[v], "",
-						[=]() { return m->pitchResponse_ == v; },
-						[=]() { m->pitchResponse_ = v; }));
-				}
-			}));
-			menu->addChild(new SGMenuSlider(new SGFloatQuantity(&m->onsetSensitivity_, 0.f, 100.f, 50.f, "Onset sensitivity", "%")));
-			menu->addChild(new SGMenuSlider(new SGFloatQuantity(&m->pitchStability_, 0.f, 100.f, 50.f, "Pitch stability", "%")));
 
 			menu->addChild(new ui::MenuSeparator);
 			menu->addChild(createMenuLabel("CV Template"));
