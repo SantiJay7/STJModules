@@ -176,6 +176,10 @@ struct SampleGate : Module {
 	double templatePhase_ = 0.0;
 	double prevTemplatePhase_ = 0.0;
 	bool templatePrevGate_ = false;
+	// Held V/Oct of the template. The gate follows gateEnd, but the pitch is
+	// held for the whole note, exactly like the live converter does.
+	float templatePitch_ = 0.f;
+	int templatePrevNote_ = -1;
 	// Per-note PROB evaluation for template playback: 0 = pending,
 	// 1 = accepted, 2 = rejected. Reset on each loop wrap.
 	uint8_t templateNoteState_[SG_MAX_TEMPLATE_NOTES] = {};
@@ -402,6 +406,8 @@ struct SampleGate : Module {
 		templateBars_ = 1;
 		templatePhase_ = 0.0;
 		templatePrevGate_ = false;
+		templatePitch_ = 0.f;
+		templatePrevNote_ = -1;
 		templateCycleActive_ = false;
 		recordNoteCount_ = 0;
 		recordOpenNote_ = -1;
@@ -532,6 +538,7 @@ struct SampleGate : Module {
 				templateFrozen_ = true;
 				freezeArmed_ = false;
 				templatePrevGate_ = false;
+				templatePrevNote_ = -1;
 				prevTemplatePhase_ = 0.0;
 				for (int i = 0; i < SG_MAX_TEMPLATE_NOTES; i++)
 					templateNoteState_[i] = 0;
@@ -1664,38 +1671,47 @@ struct SampleGate : Module {
 			if (templatePhase_ < prevTemplatePhase_) {
 				for (int i = 0; i < SG_MAX_TEMPLATE_NOTES; i++)
 					templateNoteState_[i] = 0;
+				templatePrevNote_ = -1;
 			}
 			prevTemplatePhase_ = templatePhase_;
 			float phase = (float)templatePhase_;
 			float prob = clampF(params[PROB_PARAM].getValue(), 0.f, 1.f);
-			bool noteActive = false;
-			float notePitch = 0.f;
+			// Find the note sounding at this phase. Pitch and gate are
+			// independent: the pitch is held for the whole note, while the
+			// gate only lasts until gateEnd.
+			int currentNote = -1;
+			float nextStart = 1.0f;
 			for (int i = 0; i < templateNoteCount_; i++) {
 				const NoteEvent& ev = template_[i];
-				// Never let a gate overlap the next onset, even after manual
-				// edits or when loading an older patch.
-				float nextStart = (i + 1 < templateNoteCount_) ? template_[i + 1].start : 1.0f;
-				float gateEnd = std::min(ev.gateEnd, nextStart);
-				if (phase >= ev.start && phase < gateEnd) {
-					if (templateNoteState_[i] == 0)
-						templateNoteState_[i] = (random01() < prob) ? 1 : 2;
-					if (templateNoteState_[i] == 1) {
-						noteActive = true;
-						notePitch = ev.pitch;
-					}
+				float ns = (i + 1 < templateNoteCount_) ? template_[i + 1].start : 1.0f;
+				float noteEnd = std::min(ev.start + ev.duration, ns);
+				if (phase >= ev.start && phase < noteEnd) {
+					currentNote = i;
+					nextStart = ns;
 					break;
 				}
 			}
-			if (noteActive) {
-				if (!templatePrevGate_ && inputs[SH_INPUT].isConnected())
+			bool gateNow = false;
+			if (currentNote >= 0) {
+				const NoteEvent& ev = template_[currentNote];
+				templatePitch_ = ev.pitch;
+				if (templateNoteState_[currentNote] == 0)
+					templateNoteState_[currentNote] = (random01() < prob) ? 1 : 2;
+				bool accepted = templateNoteState_[currentNote] == 1;
+				float gateEnd = std::min(ev.gateEnd, nextStart);
+				gateNow = accepted && phase < gateEnd;
+				// S&H is sampled on every accepted note onset, even when the
+				// previous gate is still open.
+				if (accepted && currentNote != templatePrevNote_ && inputs[SH_INPUT].isConnected())
 					shValue_ = inputs[SH_INPUT].getVoltage();
-				pitchVoct_ = clampF(notePitch + tranx + shValue_, -4.f, 4.f);
-				gate = true;
+				templatePrevNote_ = currentNote;
 			} else {
-				pitchVoct_ = tranx;
-				gate = false;
+				templatePrevNote_ = -1;
 			}
-			templatePrevGate_ = noteActive;
+			// Hold the last pitch in gaps too, like the live converter.
+			pitchVoct_ = clampF(templatePitch_ + tranx + shValue_, -4.f, 4.f);
+			gate = gateNow;
+			templatePrevGate_ = gateNow;
 		} else {
 			pitchVoct_ = tranx;
 			gate = false;
