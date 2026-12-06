@@ -29,9 +29,10 @@ Supported WAV formats: 8/16/24/32-bit PCM and 32-bit float.
 - **LOOP** enables loop mode. It never starts playback by itself: arm it and
   press **PLAY** to start a looped playback.
 - **FREEZE** arms a capture: the next complete START→END cycle is recorded and
-  frozen, then the template editor opens. The sample keeps playing, so it can
-  be used as a guide while editing. While the capture is armed or running, the
-  converter stays live; once frozen, the V/OCT and GATE outputs come from the
+  frozen. The compact template view then shows the captured cycle, and **EDIT**
+  opens the full piano-roll editor. The sample keeps playing, so it can be used
+  as a guide while editing. While the capture is armed or running, the converter
+  stays live; once frozen, the V/OCT, GATE and VELOCITY outputs come from the
   captured template instead.
 - **REC** is mutually exclusive with **PLAY** so the recorder cannot pick up
   its own output.
@@ -97,7 +98,9 @@ pitch is available at **V/OCT** and the activity/transient gate at **GATE**.
   follow the audio level for sustained notes.
 
 The Gate output is 0/10 V. The V/Oct output is relative to C4 and follows the
-standard 1 V/octave convention.
+standard 1 V/octave convention. **VELOCITY** outputs 0–10 V proportional to the
+event velocity: it is estimated at each onset, shared by the whole chord in
+Harmony, stored in the template and editable in the editor's gate lane.
 
 ## CV template and editor
 
@@ -114,8 +117,10 @@ the sample reaches END. This way the template always contains exactly one
 complete cycle, no matter when the button was pressed. If playback is stopped,
 pressing **PLAY** starts the capture at START.
 
-Once frozen, the editor opens in the lower half of the display. The sample
-keeps playing so you can compare the captured CV against the audio.
+Once frozen, the compact view in the lower half of the display shows a
+read-only overview of the template. Press **EDIT** in its top-right corner to
+open the full piano-roll editor; **CLOSE** or **Esc** returns to the module.
+The sample keeps playing, so you can compare the captured CV against the audio.
 
 - **Template length** follows the START/END region, capped at **8 bars**.
 - **Playback** follows the sample position, so the template and the audio loop
@@ -127,23 +132,52 @@ keeps playing so you can compare the captured CV against the audio.
   decision, gate, TRANX and S&H are shared by the whole chord, while V/Oct uses
   one polyphonic channel per voice.
 
-The editor is a **corrector**, not a full piano roll:
+The piano-roll editor draws the captured events as note bars, with a gate and
+velocity strip below:
 
 - Drag a note **vertically** to change its pitch (snap to semitones, Ctrl for
   free pitch). In a Harmony chord this edits only the selected voice.
 - Drag a note **horizontally** to move its start, using the temporal snap
   selected in the context menu. All voices in the chord move together.
 - Drag its **right edge** to change its musical duration (free, no snap).
-- Drag in the **gate strip** at the bottom to change the gate end. Duration and
-  gate are shared by all voices in the chord.
-- **Double-click** a note or press **Delete / Backspace** over it to remove it.
-  In a chord this removes only that voice; deleting the last voice removes the
-  whole event. Deleting from the gate strip removes the whole event.
-- **Ctrl+mouse wheel** zooms in/out around the cursor; the mouse wheel scrolls.
+- The bottom strip shows each event's **velocity** as the bar height and its
+  **gate** as the bar width. Drag a bar vertically to change velocity; drag its
+  right edge to change the gate end. Duration, gate and velocity are shared by
+  all voices in the chord.
+- **Select**: Shift+click toggles a note/voice; drag on empty roll space to draw
+  a marquee (Shift adds to the current selection); Ctrl+A selects everything.
+  Clicking a gate bar selects the whole event.
+- **Delete / Backspace** removes the selected voices. Double-click on empty roll
+  space adds a note, double-click a note removes that voice, and double-click a
+  gate bar removes the whole event.
+- **Audition a note**: click a note or a gate bar and the module briefly sends
+  its pitch, gate and velocity through the CV outputs, so a patched synth
+  sounds. In a Harmony chord only the clicked voice opens; the other voices stay
+  closed. It does not change the template, the transport or the position.
+- **Undo / redo**: Ctrl+Z undoes; Ctrl+Shift+Z or Ctrl+Y redoes, and the
+  **UNDO** / **REDO** buttons in the editor do the same. Adds, deletes, pitch
+  nudges, drags and pastes are recorded. The history survives closing and
+  reopening the editor, is not saved in the patch, and is reset when the
+  template is captured or cleared. While the editor is open, these shortcuts
+  take precedence over Rack's global undo.
+- **Clipboard**: Ctrl+C copies, Ctrl+X cuts and Ctrl+V pastes. It keeps pitch,
+  relative position, duration, gate and velocity. Paste lands at the mouse
+  position when it is over the roll, otherwise at the playhead (or at the start
+  when stopped); it snaps and is refused if it does not fit in the region or
+  would overlap an existing event.
+- **Audition loop**: drag in the ruler above the roll to set a range, drag its
+  edges to resize it, and double-click the ruler to reset it to the full
+  region. **LOOP** turns the preview on or off. This loop is only for listening
+  while editing: it does not change START/END, LOOP or PLAY, is not saved in the
+  patch, and stops when the editor closes.
+- **Ctrl+mouse wheel** zooms in/out around the cursor; the mouse wheel scrolls
+  pitch, and Shift+mouse wheel scrolls bars.
 
 The context menu offers **Record one cycle**, **Clear template**, **Snap pitch
 to semitones** and **Snap note start** (Free, 1 bar, 1/2, 1/4, 1/8, 1/16,
-1/32). The template and the snap settings are saved in the patch.
+1/32). The frozen template and the snap settings are saved in the patch. When a
+patch with **FREEZE on** is reopened, its template is restored and frozen again;
+the editor's undo history is not part of the patch.
 
 ## Tips
 

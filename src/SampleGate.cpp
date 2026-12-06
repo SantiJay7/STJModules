@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <vector>
 #include <algorithm>
 #include <string>
@@ -88,6 +89,7 @@ struct SampleGate : Module {
 		AUDIO_OUT_R,
 		V_OCT_OUT,
 		GATE_OUT,
+		VELOCITY_OUT,
 		NUM_OUTPUTS
 	};
 	enum LightIds {
@@ -140,6 +142,7 @@ struct SampleGate : Module {
 	float fastEnv_ = 0.f;
 	float slowEnv_ = 0.f;
 	float shValue_ = 0.f;
+	float velocity_ = 1.f;
 
 	// CV template: recorded note events from one START/END cycle.
 	// start/duration are fractions of the loop (0..1), so the template follows
@@ -154,6 +157,9 @@ struct SampleGate : Module {
 		// stores the whole chord. Timing and gate are shared by all voices.
 		int voices = 1;
 		float pitch[SG_MAX_CHORD_VOICES] = {};
+		// Event velocity, normalized to 0..1 (0..10 V at VELOCITY OUT).
+		// Like timing and gate, it is shared by all voices in the chord.
+		float velocity = 1.f;
 	};
 	NoteEvent template_[SG_MAX_TEMPLATE_NOTES];
 	int templateNoteCount_ = 0;
@@ -163,6 +169,35 @@ struct SampleGate : Module {
 	// Temporal snap for note starts, in beats. 0 = free, 4 = 1 bar,
 	// 2 = 1/2, 1 = 1/4, 0.5 = 1/8, 0.25 = 1/16, 0.125 = 1/32.
 	float templateSnapBeats_ = 1.f;
+
+	// Undo/redo history for template edits. It lives in the module instead of
+	// the overlay so closing and reopening the piano roll keeps the history.
+	struct TemplateSnapshot {
+		int count = 0;
+		bool valid = false;
+		std::vector<NoteEvent> notes;
+	};
+	std::vector<TemplateSnapshot> undoStack_;
+	std::vector<TemplateSnapshot> redoStack_;
+	// Bumped whenever the template is replaced wholesale (capture, clear).
+	// Stale undo entries are discarded when the revision does not match.
+	int templateRevision_ = 0;
+	int undoRevision_ = 0;
+	static constexpr size_t SG_MAX_UNDO = 64;
+
+	// Editor note preview: briefly overrides the CV outputs with the clicked
+	// note so a patched synth sounds. It never touches the transport or the
+	// template, and it expires on its own. In Harmony the clicked voice is
+	// placed on channel 0 (so mono destinations hear it) while the rest of
+	// the chord stays polyphonic with its gate low, which prevents a
+	// polyphonic destination from collapsing every open voice onto one pitch.
+	bool previewActive_ = false;
+	float previewPitch_ = 0.f;
+	float previewVelocity_ = 1.f;
+	int previewChordVoices_ = 1;
+	float previewChordPitch_[SG_MAX_CHORD_VOICES] = {};
+	float previewRemaining_ = 0.f;
+	float previewDelay_ = 0.f;
 
 	// Live recorder: one START->END cycle at a time. The last complete cycle
 	// is copied to template_ and is what FREEZE plays back.
@@ -177,6 +212,13 @@ struct SampleGate : Module {
 	bool freezeArmed_ = false;
 	bool templateFrozen_ = false;
 
+	// Editor-only audition loop, expressed as fractions of the START/END
+	// region. It is never persisted: closing the piano roll restores normal
+	// playback, even if the sample was not playing before the editor opened.
+	bool auditionActive_ = false;
+	float auditionStartPhase_ = 0.f;
+	float auditionEndPhase_ = 1.f;
+
 	double templatePhase_ = 0.0;
 	double prevTemplatePhase_ = 0.0;
 	bool templatePrevGate_ = false;
@@ -184,6 +226,7 @@ struct SampleGate : Module {
 	// held for the whole event, exactly like the live converter does.
 	float templatePitch_[SG_MAX_CHORD_VOICES] = {};
 	int templateVoiceCount_ = 1;
+	float templateVelocity_ = 1.f;
 	int templatePrevNote_ = -1;
 	// Per-note PROB evaluation for template playback: 0 = pending,
 	// 1 = accepted, 2 = rejected. Reset on each loop wrap.
@@ -273,6 +316,7 @@ struct SampleGate : Module {
 		configOutput(AUDIO_OUT_R, "Audio right");
 		configOutput(V_OCT_OUT, "V/Oct");
 		configOutput(GATE_OUT, "Gate");
+		configOutput(VELOCITY_OUT, "Velocity");
 	}
 
 	bool paramOn(int id) { return params[id].getValue() > 0.5f; }
@@ -404,6 +448,7 @@ struct SampleGate : Module {
 		gateHold_ = 0.f;
 		pitchTarget_ = 0.f;
 		pitchTargetSet_ = false;
+		velocity_ = 1.f;
 		chordCount_ = 0;
 		for (int i = 0; i < SG_MAX_CHORD_VOICES; i++)
 			chordVoct_[i] = 0.f;
@@ -413,12 +458,17 @@ struct SampleGate : Module {
 	}
 
 	void clearTemplate() {
+		templateRevision_++;
+		previewActive_ = false;
+		previewRemaining_ = 0.f;
+		previewDelay_ = 0.f;
 		templateValid_ = false;
 		templateNoteCount_ = 0;
 		templateBars_ = 1;
 		templatePhase_ = 0.0;
 		templatePrevGate_ = false;
 		templateVoiceCount_ = 1;
+		templateVelocity_ = 1.f;
 		for (int i = 0; i < SG_MAX_CHORD_VOICES; i++)
 			templatePitch_[i] = 0.f;
 		templatePrevNote_ = -1;
@@ -507,6 +557,7 @@ struct SampleGate : Module {
 		ev = NoteEvent();
 		ev.start = (float)loopPhase(pos);
 		ev.duration = 0.f;
+		ev.velocity = velocity_;
 		captureEventPitches(ev, pitch);
 		// The gate length follows the configured gate duration, converted to
 		// a fraction of the loop. Envelope mode (<=0) closes at the next onset.
@@ -572,6 +623,7 @@ struct SampleGate : Module {
 			if (templateCycleActive_) {
 				endTemplateCycle();
 				templateFrozen_ = true;
+				templateRevision_++;
 				freezeArmed_ = false;
 				templatePrevGate_ = false;
 				templatePrevNote_ = -1;
@@ -691,6 +743,177 @@ struct SampleGate : Module {
 		stretchNeedsReset_ = true;
 		if (!paramOn(FREEZE_PARAM) || freezeArmed_)
 			beginTemplateCycle();
+	}
+
+	// Editor audition: loop a slice of the sample without changing START, END,
+	// LOOP or PLAY. The module keeps the full-region phase for the template, so
+	// the CV follows the same absolute position while the audio loops.
+	int auditionFrameStart() {
+		int s = startFrame();
+		int e = endFrameClamped();
+		if (e <= s)
+			return s;
+		int f = s + (int)std::lround((e - s) * (double)clampF(auditionStartPhase_, 0.f, 1.f));
+		return clamp(f, s, e - 1);
+	}
+	int auditionFrameEnd() {
+		int s = startFrame();
+		int e = endFrameClamped();
+		if (e <= s)
+			return e;
+		int f = s + (int)std::lround((e - s) * (double)clampF(auditionEndPhase_, 0.f, 1.f));
+		if (f <= s)
+			f = std::min(e, s + 1);
+		return clamp(f, s + 1, e);
+	}
+	void setAuditionLoop(float startPhase, float endPhase, bool restart) {
+		std::lock_guard<std::recursive_mutex> lock(mutex_);
+		if (samples_.empty() || !templateFrozen_)
+			return;
+		startPhase = clampF(startPhase, 0.f, 1.f);
+		endPhase = clampF(endPhase, 0.f, 1.f);
+		if (endPhase <= startPhase + 0.001f)
+			return;
+		bool rangeChanged = !auditionActive_ ||
+			fabsf(startPhase - auditionStartPhase_) > 1e-4f ||
+			fabsf(endPhase - auditionEndPhase_) > 1e-4f;
+		auditionActive_ = true;
+		auditionStartPhase_ = startPhase;
+		auditionEndPhase_ = endPhase;
+		int s = auditionFrameStart();
+		int e = auditionFrameEnd();
+		// A new range starts at its beginning; dragging an edge while playing
+		// only restarts if the current position has fallen outside the slice.
+		if (!playing_ || restart || pos_ < (double)s || pos_ >= (double)e)
+			pos_ = (double)s;
+		if (rangeChanged)
+			stretchNeedsReset_ = true;
+		templatePrevNote_ = -1;
+		prevTemplatePhase_ = loopPhase(pos_);
+		for (int i = 0; i < SG_MAX_TEMPLATE_NOTES; i++)
+			templateNoteState_[i] = 0;
+	}
+	void clearAuditionLoop() {
+		std::lock_guard<std::recursive_mutex> lock(mutex_);
+		if (!auditionActive_)
+			return;
+		auditionActive_ = false;
+		stretchNeedsReset_ = true;
+		if (!playing_)
+			pos_ = (double)startFrame();
+		templatePrevNote_ = -1;
+		prevTemplatePhase_ = loopPhase(pos_);
+		for (int i = 0; i < SG_MAX_TEMPLATE_NOTES; i++)
+			templateNoteState_[i] = 0;
+	}
+
+	TemplateSnapshot makeTemplateSnapshot() const {
+		TemplateSnapshot s;
+		s.count = templateNoteCount_;
+		s.valid = templateValid_;
+		if (templateNoteCount_ > 0)
+			s.notes.assign(template_, template_ + templateNoteCount_);
+		return s;
+	}
+
+	void restoreTemplateSnapshot(const TemplateSnapshot& s) {
+		int count = std::max(0, std::min(s.count, (int)SG_MAX_TEMPLATE_NOTES));
+		int available = (int)s.notes.size();
+		for (int i = 0; i < count; i++)
+			template_[i] = i < available ? s.notes[i] : NoteEvent();
+		for (int i = count; i < SG_MAX_TEMPLATE_NOTES; i++)
+			template_[i] = NoteEvent();
+		templateNoteCount_ = count;
+		templateValid_ = s.valid && count > 0;
+		templatePrevNote_ = -1;
+		prevTemplatePhase_ = loopPhase(pos_);
+		for (int i = 0; i < SG_MAX_TEMPLATE_NOTES; i++)
+			templateNoteState_[i] = 0;
+	}
+
+	void syncUndoRevision() {
+		if (undoRevision_ != templateRevision_) {
+			undoStack_.clear();
+			redoStack_.clear();
+			undoRevision_ = templateRevision_;
+		}
+	}
+
+	void pushUndoSnapshot() {
+		std::lock_guard<std::recursive_mutex> lock(mutex_);
+		syncUndoRevision();
+		undoStack_.push_back(makeTemplateSnapshot());
+		if (undoStack_.size() > SG_MAX_UNDO)
+			undoStack_.erase(undoStack_.begin());
+		redoStack_.clear();
+	}
+
+	bool undoTemplate() {
+		std::lock_guard<std::recursive_mutex> lock(mutex_);
+		syncUndoRevision();
+		if (undoStack_.empty())
+			return false;
+		redoStack_.push_back(makeTemplateSnapshot());
+		TemplateSnapshot s = undoStack_.back();
+		undoStack_.pop_back();
+		restoreTemplateSnapshot(s);
+		return true;
+	}
+
+	bool redoTemplate() {
+		std::lock_guard<std::recursive_mutex> lock(mutex_);
+		syncUndoRevision();
+		if (redoStack_.empty())
+			return false;
+		undoStack_.push_back(makeTemplateSnapshot());
+		TemplateSnapshot s = redoStack_.back();
+		redoStack_.pop_back();
+		restoreTemplateSnapshot(s);
+		INFO("SampleGate: redo restored %d notes (stack %d, redo %d)",
+			templateNoteCount_, (int)undoStack_.size(), (int)redoStack_.size());
+		return true;
+	}
+
+	void startPreview(int note, int voice) {
+		std::lock_guard<std::recursive_mutex> lock(mutex_);
+		if (!templateFrozen_ || note < 0 || note >= templateNoteCount_)
+			return;
+		const NoteEvent& ev = template_[note];
+		if (ev.voices <= 0)
+			return;
+		if (voice < 0 || voice >= ev.voices)
+			voice = 0;
+		previewPitch_ = clampF(ev.pitch[voice], -4.f, 4.f);
+		previewVelocity_ = clampF(ev.velocity, 0.f, 1.f);
+		previewChordVoices_ = 1;
+		previewChordPitch_[0] = previewPitch_;
+		int mode = clamp((int)std::lround(params[MODE_PARAM].getValue()), 0, 2);
+		if (mode == 1 && ev.voices > 1) {
+			// Channel 0 is the clicked voice; the remaining chord voices keep
+			// their pitch but their gate stays low during the preview.
+			int ch = std::min(ev.voices, (int)SG_MAX_CHORD_VOICES);
+			int w = 1;
+			for (int v = 0; v < ch; v++) {
+				if (v == voice || w >= (int)SG_MAX_CHORD_VOICES)
+					continue;
+				previewChordPitch_[w++] = clampF(ev.pitch[v], -4.f, 4.f);
+			}
+			previewChordVoices_ = w;
+		}
+		float gateSeconds = 0.12f;
+		double region = regionSeconds();
+		if (region > 0.0)
+			gateSeconds = (float)((ev.gateEnd - ev.start) * region);
+		previewRemaining_ = clampF(gateSeconds, 0.06f, 1.5f);
+		previewDelay_ = 0.002f;
+		previewActive_ = true;
+	}
+
+	void stopPreview() {
+		std::lock_guard<std::recursive_mutex> lock(mutex_);
+		previewActive_ = false;
+		previewRemaining_ = 0.f;
+		previewDelay_ = 0.f;
 	}
 
 	static uint16_t readU16(const uint8_t* p) {
@@ -1348,6 +1571,7 @@ struct SampleGate : Module {
 			// capture never overlaps with the previous one.
 			freezeArmed_ = false;
 			templateFrozen_ = false;
+			auditionActive_ = false;
 			clearTemplate();
 			if (playing_ && !samples_.empty())
 				beginTemplateCycle();
@@ -1364,6 +1588,7 @@ struct SampleGate : Module {
 		}
 
 		float outL = 0.f, outR = 0.f;
+		bool audition = auditionActive_ && templateFrozen_ && !samples_.empty();
 		if (recording_) {
 			samples_.push_back(clampF(inL / 5.f, -1.f, 1.f));
 			samples_.push_back(clampF(inR / 5.f, -1.f, 1.f));
@@ -1375,11 +1600,11 @@ struct SampleGate : Module {
 				setParam(REC_PARAM, 0.f);
 				stopRecording();
 			}
-		} else if (playing_ && !samples_.empty()) {
+		} else if ((playing_ || audition) && !samples_.empty()) {
 			int f = frames();
-			int s = startFrame();
-			int e = endFrameClamped();
-			bool doLoop = paramOn(LOOP_PARAM);
+			int s = audition ? auditionFrameStart() : startFrame();
+			int e = audition ? auditionFrameEnd() : endFrameClamped();
+			bool doLoop = audition || paramOn(LOOP_PARAM);
 			if (stretchMode_ != 0 && f > 0) {
 				// TRANX is a CV-only transpose: it never varispeeds the audio.
 				float pitch = 1.f;
@@ -1422,7 +1647,6 @@ struct SampleGate : Module {
 				int i0 = (int)pos_;
 				if (i0 < 0) i0 = 0;
 				if (i0 >= f) i0 = f - 1;
-				bool doLoop = paramOn(LOOP_PARAM);
 				int i1 = i0 + 1;
 				if (i1 >= e)
 					i1 = doLoop ? s : i0;
@@ -1674,6 +1898,11 @@ struct SampleGate : Module {
 			}
 		}
 
+		// Capture onset strength once per articulation. A 0.5 full-scale
+		// transient already reaches 10 V; quieter playing retains dynamics.
+		if (noteStart)
+			velocity_ = clampF(fastEnv_ * 2.f, 0.f, 1.f);
+
 		// S&H: shValue_ is sampled on accepted onsets from the SH input.
 		// It is summed with TRANX; the range is defined by the incoming signal.
 		bool sounding = gate || playing_;
@@ -1712,7 +1941,7 @@ struct SampleGate : Module {
 	} else {
 		// Template playback: freeze replaces the live converter with the
 		// recorded note events, synced to the loop speed.
-		if (templateValid_ && templateNoteCount_ > 0 && playing_) {
+		if (templateValid_ && templateNoteCount_ > 0 && (playing_ || audition)) {
 			// Phase follows the sample position directly, so the template
 			// cycle and the audio loop start and end at exactly the same point.
 			templatePhase_ = loopPhase(pos_);
@@ -1744,6 +1973,7 @@ struct SampleGate : Module {
 			if (currentNote >= 0) {
 				const NoteEvent& ev = template_[currentNote];
 				templateVoiceCount_ = std::max(1, std::min(ev.voices, SG_MAX_CHORD_VOICES));
+				templateVelocity_ = clampF(ev.velocity, 0.f, 1.f);
 				for (int v = 0; v < templateVoiceCount_; v++)
 					templatePitch_[v] = ev.pitch[v];
 				if (templateNoteState_[currentNote] == 0)
@@ -1759,7 +1989,8 @@ struct SampleGate : Module {
 			} else {
 				templatePrevNote_ = -1;
 			}
-			// Hold the last pitches in gaps too, like the live converter.
+			// Hold the last pitches and velocity in gaps too, like the live converter.
+			velocity_ = templateVelocity_;
 			pitchVoct_ = clampF(templatePitch_[0] + tranx + shValue_, -4.f, 4.f);
 			gate = gateNow;
 			templatePrevGate_ = gateNow;
@@ -1777,9 +2008,11 @@ struct SampleGate : Module {
 		int ch = std::max(1, std::min(templateVoiceCount_, SG_MAX_CHORD_VOICES));
 		outputs[V_OCT_OUT].setChannels(ch);
 		outputs[GATE_OUT].setChannels(ch);
+		outputs[VELOCITY_OUT].setChannels(ch);
 		for (int c = 0; c < ch; c++) {
 			outputs[V_OCT_OUT].setVoltage(clampF(templatePitch_[c] + tranx + shValue_, -4.f, 4.f), c);
 			outputs[GATE_OUT].setVoltage(gate ? 10.f : 0.f, c);
+			outputs[VELOCITY_OUT].setVoltage(templateVelocity_ * 10.f, c);
 		}
 	} else if (!templateFrozen_ && mode == 1 && (stableChordCount_ > 0 || chordCount_ > 0)) {
 		const float* src = stableChordCount_ > 0 ? stableChordVoct_ : chordVoct_;
@@ -1787,15 +2020,50 @@ struct SampleGate : Module {
 		int ch = std::max(1, std::min(srcCount, SG_MAX_CHORD_VOICES));
 		outputs[V_OCT_OUT].setChannels(ch);
 		outputs[GATE_OUT].setChannels(ch);
+		outputs[VELOCITY_OUT].setChannels(ch);
 		for (int c = 0; c < ch; c++) {
 			outputs[V_OCT_OUT].setVoltage(clampF(src[c] + tranx + shValue_, -4.f, 4.f), c);
 			outputs[GATE_OUT].setVoltage(gate ? 10.f : 0.f, c);
+			outputs[VELOCITY_OUT].setVoltage(velocity_ * 10.f, c);
 		}
 	} else {
 		outputs[V_OCT_OUT].setChannels(1);
 		outputs[GATE_OUT].setChannels(1);
+		outputs[VELOCITY_OUT].setChannels(1);
 		outputs[V_OCT_OUT].setVoltage(pitchVoct_);
 		outputs[GATE_OUT].setVoltage(gate ? 10.f : 0.f);
+		outputs[VELOCITY_OUT].setVoltage(velocity_ * 10.f);
+	}
+
+	if (previewActive_) {
+		// A short gate-low gap guarantees a rising edge even if the template
+		// gate was already high. The pitch/velocity outputs follow the click.
+		bool previewGate = false;
+		if (previewDelay_ > 0.f) {
+			previewDelay_ = std::max(0.f, previewDelay_ - dt);
+		} else {
+			previewRemaining_ -= dt;
+			if (previewRemaining_ <= 0.f)
+				previewActive_ = false;
+			else
+				previewGate = true;
+		}
+		if (previewActive_) {
+			int ch = (templateFrozen_ && mode == 1) ? previewChordVoices_ : 1;
+			ch = std::max(1, std::min(ch, (int)SG_MAX_CHORD_VOICES));
+			outputs[V_OCT_OUT].setChannels(ch);
+			outputs[GATE_OUT].setChannels(ch);
+			outputs[VELOCITY_OUT].setChannels(ch);
+			for (int c = 0; c < ch; c++) {
+				float pitch = c == 0 ? previewPitch_ : previewChordPitch_[c];
+				outputs[V_OCT_OUT].setVoltage(clampF(pitch + tranx + shValue_, -4.f, 4.f), c);
+				// Only the clicked voice opens; the other chord pitches stay
+				// available so a poly destination does not fold them onto
+				// channel 0 and play a unison version of the chord.
+				outputs[GATE_OUT].setVoltage(c == 0 && previewGate ? 10.f : 0.f, c);
+				outputs[VELOCITY_OUT].setVoltage(previewVelocity_ * 10.f, c);
+			}
+		}
 	}
 
 		// Keep cached transport states in sync with params changed by triggers,
@@ -1834,6 +2102,7 @@ struct SampleGate : Module {
 				// add the complete chord alongside it when there is one.
 				json_object_set_new(noteJ, "pitch", json_real(template_[i].pitch[0]));
 				json_object_set_new(noteJ, "voices", json_integer(voices));
+				json_object_set_new(noteJ, "velocity", json_real(clampF(template_[i].velocity, 0.f, 1.f)));
 				if (voices > 1) {
 					json_t* pitchesJ = json_array();
 					for (int v = 0; v < voices; v++)
@@ -1924,6 +2193,9 @@ struct SampleGate : Module {
 				json_t* gateEndJ = json_object_get(noteJ, "gateEnd");
 				template_[i].gateEnd = gateEndJ ? clampF((float)json_real_value(gateEndJ), 0.f, 1.f)
 				                               : template_[i].start + template_[i].duration;
+				json_t* velocityJ = json_object_get(noteJ, "velocity");
+				if (velocityJ)
+					template_[i].velocity = clampF((float)json_number_value(velocityJ), 0.f, 1.f);
 				json_t* pitchesJ = json_object_get(noteJ, "pitches");
 				if (pitchesJ && json_is_array(pitchesJ) && json_array_size(pitchesJ) > 0) {
 					int voices = std::min((int)json_array_size(pitchesJ), SG_MAX_CHORD_VOICES);
@@ -1995,6 +2267,11 @@ struct SampleGate : Module {
 			resetPitchTracking();
 			resetConverter();
 		}
+		// Rack restores params before calling dataFromJson(). Without syncing
+		// this cache, the first process() call would see FREEZE as a fresh
+		// press, clear the template we just loaded and arm a new capture.
+		// Keeping the cache in sync lets the restored template freeze and play.
+		freezeWasOn_ = paramOn(FREEZE_PARAM);
 	}
 
 };
@@ -2127,6 +2404,7 @@ struct SampleGateEditor : Widget {
 	Vec dragPos_ = Vec(0.f, 0.f);
 	Vec dragStartPos_ = Vec(0.f, 0.f);
 	float dragStartValue_ = 0.f;
+	std::function<void()> onEdit;
 
 	// Grid snap for note starts is read from the module (see the context menu).
 
@@ -2344,6 +2622,15 @@ struct SampleGateEditor : Widget {
 		nvgFontSize(vg, 6.f);
 		nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
 		nvgText(vg, 4.f, 3.f, module_->templateSnapSemitones_ ? "SNAP" : "FREE", NULL);
+		// EDIT opens the full piano-roll overlay. The small view itself is
+		// read-only, so double-click remains available for add/delete there.
+		nvgBeginPath(vg);
+		nvgRoundedRect(vg, box.size.x - 34.f, 1.f, 32.f, 12.f, 2.f);
+		nvgFillColor(vg, nvgRGBA(0x46, 0xc8, 0xd9, 0x35));
+		nvgFill(vg);
+		nvgFillColor(vg, nvgRGB(0x46, 0xc8, 0xd9));
+		nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_TOP);
+		nvgText(vg, box.size.x - 18.f, 3.f, "EDIT", NULL);
 		// Status strip at the bottom so it is clearly visible.
 		char status[48];
 		snprintf(status, sizeof(status), "%d notes / %d bars%s", notes(), bars(),
@@ -2363,28 +2650,11 @@ struct SampleGateEditor : Widget {
 		if (!module_ || !visible) return;
 		// Position events are already local to this widget in Rack.
 		Vec p = e.pos;
-		if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_PRESS) {
-			int voice = -1;
-			int n = noteAt(p.x, p.y, &voice);
-			if (n >= 0) {
-				const SampleGate::NoteEvent& ev = module_->template_[n];
-				float x1 = phaseToX(ev.start + ev.duration);
-				dragNote_ = n;
-				dragVoice_ = voice;
-				dragPos_ = p;
-				dragStartPos_ = p;
-				dragStartValue_ = ev.pitch[voice >= 0 ? voice : 0];
-				if (p.x > x1 - 6.f)
-					dragMode_ = 2;
-				else if (p.y > box.size.y - 18.f)
-					dragMode_ = 3;
-				else
-					dragMode_ = 0;
-				e.consume(this);
-			}
-		} else if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_RELEASE) {
-			dragNote_ = -1;
-			dragVoice_ = -1;
+		if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_PRESS &&
+				p.x >= box.size.x - 36.f && p.x <= box.size.x && p.y >= 0.f && p.y <= 15.f) {
+			if (onEdit)
+				onEdit();
+			e.consume(this);
 		}
 	}
 
@@ -2460,24 +2730,16 @@ struct SampleGateEditor : Widget {
 	}
 
 	void onDoubleClick(const DoubleClickEvent& e) override {
-		if (!module_ || !visible) return;
-		deleteNote(hoverNote_, hoverVoice_);
+		// Adding and deleting is intentionally left to the full overlay.
 	}
 
 	void onHoverKey(const HoverKeyEvent& e) override {
-		if (!module_ || !visible) return;
-		if ((e.key == GLFW_KEY_DELETE || e.key == GLFW_KEY_BACKSPACE) && e.action == GLFW_PRESS) {
-			deleteNote(hoverNote_, hoverVoice_);
-			e.consume(this);
-		}
+		// Read-only overview: no inline delete shortcuts.
 	}
 
 	void onHover(const HoverEvent& e) override {
-		if (!module_ || !visible) return;
-		// Position events are already local to this widget in Rack.
-		Vec p = e.pos;
-		hoverNote_ = noteAt(p.x, p.y, &hoverVoice_);
-		e.consume(this);
+		hoverNote_ = -1;
+		hoverVoice_ = -1;
 	}
 
 	void onHoverScroll(const HoverScrollEvent& e) override {
@@ -2557,9 +2819,12 @@ struct SGGateDurationQuantity : Quantity {
 	}
 };
 
+struct SampleGateEditorOverlay;
+
 struct SampleGateWidget : ModuleWidget {
 	SampleGate* module_ = NULL;
 	SampleGateEditor* editor_ = NULL;
+	SampleGateEditorOverlay* editorOverlay_ = NULL;
 
 	explicit SampleGateWidget(SampleGate* module) : ModuleWidget() {
 		module_ = module;
@@ -2591,26 +2856,33 @@ struct SampleGateWidget : ModuleWidget {
 		addInput(createInputCentered<PJ301MPort>(Vec(105, 302), module, SampleGate::LOOP_TRIG_INPUT));
 
 		// Start/end line up in column above S&H and PROB.
-		addParam(createParamCentered<RoundSmallBlackKnob>(Vec(195, 272), module, SampleGate::START_PARAM));
+		addParam(createParamCentered<RoundSmallBlackKnob>(Vec(198, 272), module, SampleGate::START_PARAM));
 		addParam(createParamCentered<RoundSmallBlackKnob>(Vec(235, 272), module, SampleGate::END_PARAM));
 
 		// Gate/CV converter: S&H input and probability knob on the right.
-		addInput(createInputCentered<PJ301MPort>(Vec(195, 302), module, SampleGate::SH_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(198, 302), module, SampleGate::SH_INPUT));
 		addParam(createParamCentered<RoundSmallBlackKnob>(Vec(235, 302), module, SampleGate::PROB_PARAM));
 
-		// Bottom row: cyclic mode switch, TRANX input, V/OCT and GATE outputs.
+		// Bottom rows: TRANX sits beside S&H; the former TRANX position is now
+		// the velocity output. Existing port ids are preserved for old patches.
 		// GATE_TRIG_INPUT (id 7) is intentionally left as a hole so old patches
 		// keep their port ids; the input itself is no longer on the panel.
 		// Mode switch raised a few pixels so the "MODE" label fits underneath.
 		addParam(createParamCentered<SampleGateModeSwitch>(Vec(30, 336), module, SampleGate::MODE_PARAM));
-		addInput(createInputCentered<PJ301MPort>(Vec(160, 342), module, SampleGate::V_OCT_INPUT));
+		addInput(createInputCentered<PJ301MPort>(Vec(160, 302), module, SampleGate::V_OCT_INPUT));
+		addOutput(createOutputCentered<PJ301MPort>(Vec(160, 342), module, SampleGate::VELOCITY_OUT));
 		addOutput(createOutputCentered<PJ301MPort>(Vec(198, 342), module, SampleGate::V_OCT_OUT));
 		addOutput(createOutputCentered<PJ301MPort>(Vec(235, 342), module, SampleGate::GATE_OUT));
 
 		// CV template editor overlay (shown when FREEZE is on).
 		editor_ = new SampleGateEditor(module);
+		editor_->onEdit = [this]() { openPianoRoll(); };
 		addChild(editor_);
 	}
+
+	~SampleGateWidget();
+	void openPianoRoll();
+	void closePianoRoll();
 
 	void draw(const DrawArgs& args) override {
 		ModuleWidget::draw(args);
@@ -2928,11 +3200,12 @@ struct SampleGateWidget : ModuleWidget {
 		text(69, 253, "PLAY", light, 7.f);
 		text(105, 253, "LOOP", light, 7.f);
 		text(141, 253, "FREEZE", light, 7.f);
-		text(195, 253, "START", light, 7.f);
+		text(198, 253, "START", light, 7.f);
 		text(235, 253, "END", light, 7.f);
 
 		// Converter controls.
-		text(195, 320, "S&H", dim, 7.f);
+		text(160, 320, "TRANX", dim, 7.f);
+		text(198, 320, "S&H", dim, 7.f);
 		text(235, 320, "PROB", dim, 7.f);
 		textLeft(46, 322, "MELODY", dim, 7.f);
 		textLeft(46, 334, "HARMONY", dim, 7.f);
@@ -2940,7 +3213,7 @@ struct SampleGateWidget : ModuleWidget {
 		text(30, 362, "MODE", dim, 6.5f);
 
 		// Bottom jack labels.
-		text(160, 362, "TRANX", dim, 7.f);
+		text(160, 362, "VELOCITY", dim, 6.f);
 		text(198, 362, "V/OCT", dim, 7.f);
 		text(235, 362, "GATE", dim, 7.f);
 
@@ -3136,6 +3409,7 @@ struct SampleGateWidget : ModuleWidget {
 				}));
 			menu->addChild(createMenuItem("Clear template", "",
 				[=]() {
+					closePianoRoll();
 					std::lock_guard<std::recursive_mutex> lock(m->mutex_);
 					m->clearTemplate();
 				}));
@@ -3167,5 +3441,7 @@ struct SampleGateWidget : ModuleWidget {
 		}
 	}
 };
+
+#include "SampleGateEditorOverlay.hpp"
 
 Model* modelSampleGate = createModel<SampleGate, SampleGateWidget>("SampleGate");
