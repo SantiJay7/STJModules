@@ -102,9 +102,10 @@ standard 1 V/octave convention.
 ## CV template and editor
 
 While **PLAY** runs with **FREEZE off**, the converter records one full
-START→END cycle as a **CV template**: a list of notes with their real start
-time, duration and pitch, plus a gate whose length follows the configured
-**Gate duration**.
+START→END cycle as a **CV template**: a list of note/chord events with their
+real start time, duration and pitch, plus a gate whose length follows the
+configured **Gate duration**. In **Harmony**, each event stores the complete
+detected chord (up to four voices), not just its main note.
 
 Pressing **FREEZE** *arms* the capture instead of freezing the cycle that is
 already in progress. The display shows **ARMED / Waiting for START**; at the
@@ -121,18 +122,23 @@ keeps playing so you can compare the captured CV against the audio.
   start and end at exactly the same point.
 - **Turning FREEZE off** clears the template and returns to live conversion,
   so a new capture never overlaps with the previous one.
-- **PROB** also applies to template playback: each note is accepted or skipped
-  at its onset, and the decision is re-rolled on every loop.
+- **PROB** also applies to template playback: each event is accepted or skipped
+  at its onset, and the decision is re-rolled on every loop. In Harmony the
+  decision, gate, TRANX and S&H are shared by the whole chord, while V/Oct uses
+  one polyphonic channel per voice.
 
 The editor is a **corrector**, not a full piano roll:
 
 - Drag a note **vertically** to change its pitch (snap to semitones, Ctrl for
-  free pitch).
+  free pitch). In a Harmony chord this edits only the selected voice.
 - Drag a note **horizontally** to move its start, using the temporal snap
-  selected in the context menu.
+  selected in the context menu. All voices in the chord move together.
 - Drag its **right edge** to change its musical duration (free, no snap).
-- Drag in the **gate strip** at the bottom to change the gate end.
+- Drag in the **gate strip** at the bottom to change the gate end. Duration and
+  gate are shared by all voices in the chord.
 - **Double-click** a note or press **Delete / Backspace** over it to remove it.
+  In a chord this removes only that voice; deleting the last voice removes the
+  whole event. Deleting from the gate strip removes the whole event.
 - **Ctrl+mouse wheel** zooms in/out around the cursor; the mouse wheel scrolls.
 
 The context menu offers **Record one cycle**, **Clear template**, **Snap pitch

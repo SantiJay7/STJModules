@@ -150,7 +150,10 @@ struct SampleGate : Module {
 		float start = 0.f;
 		float duration = 0.f; // musical duration until the next onset
 		float gateEnd = 0.f;  // gate off time (start + configured gate duration)
-		float pitch = 0.f;
+		// One event per articulation. Melody/Groove use one voice; Harmony
+		// stores the whole chord. Timing and gate are shared by all voices.
+		int voices = 1;
+		float pitch[SG_MAX_CHORD_VOICES] = {};
 	};
 	NoteEvent template_[SG_MAX_TEMPLATE_NOTES];
 	int templateNoteCount_ = 0;
@@ -177,9 +180,10 @@ struct SampleGate : Module {
 	double templatePhase_ = 0.0;
 	double prevTemplatePhase_ = 0.0;
 	bool templatePrevGate_ = false;
-	// Held V/Oct of the template. The gate follows gateEnd, but the pitch is
-	// held for the whole note, exactly like the live converter does.
-	float templatePitch_ = 0.f;
+	// Held V/Oct of the template. The gate follows gateEnd, but pitches are
+	// held for the whole event, exactly like the live converter does.
+	float templatePitch_[SG_MAX_CHORD_VOICES] = {};
+	int templateVoiceCount_ = 1;
 	int templatePrevNote_ = -1;
 	// Per-note PROB evaluation for template playback: 0 = pending,
 	// 1 = accepted, 2 = rejected. Reset on each loop wrap.
@@ -414,7 +418,9 @@ struct SampleGate : Module {
 		templateBars_ = 1;
 		templatePhase_ = 0.0;
 		templatePrevGate_ = false;
-		templatePitch_ = 0.f;
+		templateVoiceCount_ = 1;
+		for (int i = 0; i < SG_MAX_CHORD_VOICES; i++)
+			templatePitch_[i] = 0.f;
 		templatePrevNote_ = -1;
 		templateCycleActive_ = false;
 		recordNoteCount_ = 0;
@@ -470,6 +476,27 @@ struct SampleGate : Module {
 		recordOpenNote_ = -1;
 	}
 
+	// Copy the pitches heard by the live converter into one template event.
+	// Harmony uses the stabilized chord when available; the monophonic pitch
+	// is only a fallback for the very first analysis frames.
+	void captureEventPitches(NoteEvent& ev, float monoPitch) {
+		int mode = clamp((int)std::lround(params[MODE_PARAM].getValue()), 0, 2);
+		if (mode == 1) {
+			const float* src = stableChordCount_ > 0 ? stableChordVoct_ : chordVoct_;
+			int count = stableChordCount_ > 0 ? stableChordCount_ : chordCount_;
+			if (count > 0) {
+				ev.voices = std::max(1, std::min(count, SG_MAX_CHORD_VOICES));
+				for (int v = 0; v < ev.voices; v++)
+					ev.pitch[v] = src[v];
+				return;
+			}
+		}
+		ev.voices = 1;
+		ev.pitch[0] = monoPitch;
+		for (int v = 1; v < SG_MAX_CHORD_VOICES; v++)
+			ev.pitch[v] = 0.f;
+	}
+
 	void recordTemplateOnset(double pos, float pitch) {
 		if (!templateCycleActive_)
 			return;
@@ -477,9 +504,10 @@ struct SampleGate : Module {
 		if (recordNoteCount_ >= SG_MAX_TEMPLATE_NOTES)
 			return;
 		NoteEvent& ev = recordNotes_[recordNoteCount_++];
+		ev = NoteEvent();
 		ev.start = (float)loopPhase(pos);
 		ev.duration = 0.f;
-		ev.pitch = pitch;
+		captureEventPitches(ev, pitch);
 		// The gate length follows the configured gate duration, converted to
 		// a fraction of the loop. Envelope mode (<=0) closes at the next onset.
 		double loopSec = regionSeconds();
@@ -1667,8 +1695,18 @@ struct SampleGate : Module {
 			// not the transition.
 			if (recordOpenNote_ >= 0) {
 				recordNoteAge_ += dt;
-				if (recordNoteAge_ < SG_RECORD_PITCH_SETTLE && pitchHistCount_ > 0)
-					recordNotes_[recordOpenNote_].pitch = pitchEst();
+				if (recordNoteAge_ < SG_RECORD_PITCH_SETTLE) {
+					NoteEvent& ev = recordNotes_[recordOpenNote_];
+					if (mode == 1) {
+						// The 100 ms Harmony refresh replaces the provisional
+						// two-voice onset chord with the full detected chord.
+						if (stableChordCount_ > 0 || chordCount_ > 0)
+							captureEventPitches(ev, pitchTarget_);
+					} else if (pitchHistCount_ > 0) {
+						ev.voices = 1;
+						ev.pitch[0] = pitchEst();
+					}
+				}
 			}
 		}
 	} else {
@@ -1705,7 +1743,9 @@ struct SampleGate : Module {
 			bool gateNow = false;
 			if (currentNote >= 0) {
 				const NoteEvent& ev = template_[currentNote];
-				templatePitch_ = ev.pitch;
+				templateVoiceCount_ = std::max(1, std::min(ev.voices, SG_MAX_CHORD_VOICES));
+				for (int v = 0; v < templateVoiceCount_; v++)
+					templatePitch_[v] = ev.pitch[v];
 				if (templateNoteState_[currentNote] == 0)
 					templateNoteState_[currentNote] = (random01() < prob) ? 1 : 2;
 				bool accepted = templateNoteState_[currentNote] == 1;
@@ -1719,8 +1759,8 @@ struct SampleGate : Module {
 			} else {
 				templatePrevNote_ = -1;
 			}
-			// Hold the last pitch in gaps too, like the live converter.
-			pitchVoct_ = clampF(templatePitch_ + tranx + shValue_, -4.f, 4.f);
+			// Hold the last pitches in gaps too, like the live converter.
+			pitchVoct_ = clampF(templatePitch_[0] + tranx + shValue_, -4.f, 4.f);
 			gate = gateNow;
 			templatePrevGate_ = gateNow;
 		} else {
@@ -1731,7 +1771,17 @@ struct SampleGate : Module {
 
 	outputs[AUDIO_OUT_L].setVoltage(outL);
 	outputs[AUDIO_OUT_R].setVoltage(outR);
-	if (!templateFrozen_ && mode == 1 && (stableChordCount_ > 0 || chordCount_ > 0)) {
+	if (templateFrozen_ && mode == 1) {
+		// A frozen Harmony event is one chord: shared gate/PROB/S&H, with an
+		// independently editable pitch on each polyphonic V/Oct channel.
+		int ch = std::max(1, std::min(templateVoiceCount_, SG_MAX_CHORD_VOICES));
+		outputs[V_OCT_OUT].setChannels(ch);
+		outputs[GATE_OUT].setChannels(ch);
+		for (int c = 0; c < ch; c++) {
+			outputs[V_OCT_OUT].setVoltage(clampF(templatePitch_[c] + tranx + shValue_, -4.f, 4.f), c);
+			outputs[GATE_OUT].setVoltage(gate ? 10.f : 0.f, c);
+		}
+	} else if (!templateFrozen_ && mode == 1 && (stableChordCount_ > 0 || chordCount_ > 0)) {
 		const float* src = stableChordCount_ > 0 ? stableChordVoct_ : chordVoct_;
 		int srcCount = stableChordCount_ > 0 ? stableChordCount_ : chordCount_;
 		int ch = std::max(1, std::min(srcCount, SG_MAX_CHORD_VOICES));
@@ -1779,7 +1829,17 @@ struct SampleGate : Module {
 				json_object_set_new(noteJ, "start", json_real(template_[i].start));
 				json_object_set_new(noteJ, "duration", json_real(template_[i].duration));
 				json_object_set_new(noteJ, "gateEnd", json_real(template_[i].gateEnd));
-				json_object_set_new(noteJ, "pitch", json_real(template_[i].pitch));
+				int voices = std::max(1, std::min(template_[i].voices, SG_MAX_CHORD_VOICES));
+				// Keep the original single-pitch field for older patches, and
+				// add the complete chord alongside it when there is one.
+				json_object_set_new(noteJ, "pitch", json_real(template_[i].pitch[0]));
+				json_object_set_new(noteJ, "voices", json_integer(voices));
+				if (voices > 1) {
+					json_t* pitchesJ = json_array();
+					for (int v = 0; v < voices; v++)
+						json_array_append_new(pitchesJ, json_real(template_[i].pitch[v]));
+					json_object_set_new(noteJ, "pitches", pitchesJ);
+				}
 				json_array_append_new(arr, noteJ);
 			}
 			json_object_set_new(obj, "notes", arr);
@@ -1855,6 +1915,7 @@ struct SampleGate : Module {
 			for (int i = 0; i < n; i++) {
 				json_t* noteJ = json_array_get(notesJ, i);
 				if (!noteJ) continue;
+				template_[i] = NoteEvent();
 				json_t* startJ = json_object_get(noteJ, "start");
 				json_t* durationJ = json_object_get(noteJ, "duration");
 				json_t* pitchJ = json_object_get(noteJ, "pitch");
@@ -1863,7 +1924,19 @@ struct SampleGate : Module {
 				json_t* gateEndJ = json_object_get(noteJ, "gateEnd");
 				template_[i].gateEnd = gateEndJ ? clampF((float)json_real_value(gateEndJ), 0.f, 1.f)
 				                               : template_[i].start + template_[i].duration;
-				template_[i].pitch = pitchJ ? (float)json_real_value(pitchJ) : 0.f;
+				json_t* pitchesJ = json_object_get(noteJ, "pitches");
+				if (pitchesJ && json_is_array(pitchesJ) && json_array_size(pitchesJ) > 0) {
+					int voices = std::min((int)json_array_size(pitchesJ), SG_MAX_CHORD_VOICES);
+					template_[i].voices = voices;
+					for (int v = 0; v < voices; v++) {
+						json_t* pv = json_array_get(pitchesJ, v);
+						template_[i].pitch[v] = pv ? clampF((float)json_number_value(pv), -4.f, 4.f) : 0.f;
+					}
+				} else {
+					// Monophonic template from an older version.
+					template_[i].voices = 1;
+					template_[i].pitch[0] = pitchJ ? clampF((float)json_number_value(pitchJ), -4.f, 4.f) : 0.f;
+				}
 			}
 			templateNoteCount_ = n;
 			templateValid_ = n > 0;
@@ -1880,10 +1953,11 @@ struct SampleGate : Module {
 				json_t* gateJ = json_object_get(stepJ, "gate");
 				if (!gateJ || !json_boolean_value(gateJ)) continue;
 				json_t* pitchJ = json_object_get(stepJ, "pitch");
+				template_[count] = NoteEvent();
 				template_[count].start = (float)i / (float)n;
 				template_[count].duration = 1.f / (float)n;
 				template_[count].gateEnd = template_[count].start + template_[count].duration;
-				template_[count].pitch = pitchJ ? (float)json_real_value(pitchJ) : 0.f;
+				template_[count].pitch[0] = pitchJ ? (float)json_real_value(pitchJ) : 0.f;
 				count++;
 			}
 			templateNoteCount_ = count;
@@ -2046,8 +2120,10 @@ struct SampleGateEditor : Widget {
 	int zoomBars_ = 1;
 	int scrollBar_ = 0;
 	int dragNote_ = -1;
+	int dragVoice_ = -1;
 	int dragMode_ = 0; // 0 = undecided, 1 = pitch, 2 = duration, 3 = gateEnd, 4 = start
 	int hoverNote_ = -1;
+	int hoverVoice_ = -1;
 	Vec dragPos_ = Vec(0.f, 0.f);
 	Vec dragStartPos_ = Vec(0.f, 0.f);
 	float dragStartValue_ = 0.f;
@@ -2115,9 +2191,23 @@ struct SampleGateEditor : Widget {
 		return clampF(beats / ((float)bars() * 4.f), 0.f, 1.f);
 	}
 
-	int noteAt(float x, float y) {
+	int noteAt(float x, float y, int* voiceOut = NULL) {
+		if (voiceOut)
+			*voiceOut = -1;
 		int n = notes();
+		// The gate strip belongs to the whole event, not to one voice.
+		if (y > box.size.y - 18.f) {
+			for (int i = 0; i < n; i++) {
+				const SampleGate::NoteEvent& ev = module_->template_[i];
+				float x0 = phaseToX(ev.start);
+				float x1 = phaseToX(ev.start + ev.duration);
+				if (x >= x0 - 4.f && x <= x1 + 4.f)
+					return i;
+			}
+			return -1;
+		}
 		int best = -1;
+		int bestVoice = -1;
 		float bestDist = 1e9f;
 		for (int i = 0; i < n; i++) {
 			const SampleGate::NoteEvent& ev = module_->template_[i];
@@ -2125,14 +2215,23 @@ struct SampleGateEditor : Widget {
 			float x1 = phaseToX(ev.start + ev.duration);
 			if (x < x0 - 4.f || x > x1 + 4.f)
 				continue;
-			float dist = fabsf(y - pitchToY(ev.pitch));
-			if (dist < bestDist) {
-				bestDist = dist;
-				best = i;
+			int voices = std::max(1, std::min(ev.voices, SampleGate::SG_MAX_CHORD_VOICES));
+			for (int v = 0; v < voices; v++) {
+				float dist = fabsf(y - pitchToY(ev.pitch[v]));
+				if (dist < bestDist) {
+					bestDist = dist;
+					best = i;
+					bestVoice = v;
+				}
 			}
 		}
-		// Accept the closest note if it is reasonably near the pitch line.
-		return bestDist < 18.f ? best : -1;
+		// Accept the closest voice if it is reasonably near its pitch line.
+		if (bestDist < 18.f) {
+			if (voiceOut)
+				*voiceOut = bestVoice;
+			return best;
+		}
+		return -1;
 	}
 
 	// The parent draws us manually on top of the display.
@@ -2184,25 +2283,37 @@ struct SampleGateEditor : Widget {
 			nvgStroke(vg);
 		}
 
-		// Notes: horizontal pitch line plus a gate bar underneath.
+		// Events: one horizontal segment per voice, plus a shared gate bar.
 		for (int i = 0; i < notes(); i++) {
 			const SampleGate::NoteEvent& ev = module_->template_[i];
 			float x0 = phaseToX(ev.start);
 			float x1 = phaseToX(ev.start + ev.duration);
 			if (x1 < 0.f || x0 > box.size.x)
 				continue;
-			float y = pitchToY(ev.pitch);
+			int voices = std::max(1, std::min(ev.voices, SampleGate::SG_MAX_CHORD_VOICES));
+			for (int v = 0; v < voices; v++) {
+				float y = pitchToY(ev.pitch[v]);
+				// Rounded pitch segment with a small gap at the end so
+				// consecutive events do not visually merge.
+				float xEnd = std::max(x0 + 1.f, x1 - 1.f);
+				nvgBeginPath(vg);
+				nvgRoundedRect(vg, x0, y - 1.5f, std::max(1.f, xEnd - x0), 3.f, 1.f);
+				nvgFillColor(vg, nvgRGB(0xe8, 0xb3, 0x4a));
+				nvgFill(vg);
 
-			// Rounded pitch segment with a small gap at the end so
-			// consecutive notes do not visually merge.
-			float xEnd = std::max(x0 + 1.f, x1 - 1.f);
-			nvgBeginPath(vg);
-			nvgRoundedRect(vg, x0, y - 1.5f, std::max(1.f, xEnd - x0), 3.f, 1.f);
-			nvgFillColor(vg, nvgRGB(0xe8, 0xb3, 0x4a));
-			nvgFill(vg);
+				bool selected = (i == hoverNote_ && v == hoverVoice_) ||
+				                (i == dragNote_ && v == dragVoice_);
+				if (selected) {
+					nvgBeginPath(vg);
+					nvgRect(vg, x0 - 1.f, y - 5.f, std::max(2.f, x1 - x0 + 2.f), 10.f);
+					nvgStrokeColor(vg, nvgRGBA(0xff, 0xff, 0xff, 0x60));
+					nvgStrokeWidth(vg, 1.f);
+					nvgStroke(vg);
+				}
+			}
 
 			// Trigger line at the onset, plus a thin bar for the configured
-			// gate duration.
+			// gate duration. Both are shared by every voice in the chord.
 			nvgBeginPath(vg);
 			nvgMoveTo(vg, x0, box.size.y - 16.f);
 			nvgLineTo(vg, x0, box.size.y - 2.f);
@@ -2215,14 +2326,6 @@ struct SampleGateEditor : Widget {
 				nvgRect(vg, x0 + 1.f, box.size.y - 10.f, gx - x0 - 1.f, 3.f);
 				nvgFillColor(vg, nvgRGBA(0x46, 0xc8, 0xd9, 0x50));
 				nvgFill(vg);
-			}
-
-			if (i == hoverNote_ || i == dragNote_) {
-				nvgBeginPath(vg);
-				nvgRect(vg, x0 - 1.f, y - 5.f, std::max(2.f, x1 - x0 + 2.f), 10.f);
-				nvgStrokeColor(vg, nvgRGBA(0xff, 0xff, 0xff, 0x60));
-				nvgStrokeWidth(vg, 1.f);
-				nvgStroke(vg);
 			}
 		}
 
@@ -2258,16 +2361,19 @@ struct SampleGateEditor : Widget {
 
 	void onButton(const ButtonEvent& e) override {
 		if (!module_ || !visible) return;
-		Vec p = e.pos.minus(box.pos);
+		// Position events are already local to this widget in Rack.
+		Vec p = e.pos;
 		if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_PRESS) {
-			int n = noteAt(p.x, p.y);
+			int voice = -1;
+			int n = noteAt(p.x, p.y, &voice);
 			if (n >= 0) {
 				const SampleGate::NoteEvent& ev = module_->template_[n];
 				float x1 = phaseToX(ev.start + ev.duration);
 				dragNote_ = n;
+				dragVoice_ = voice;
 				dragPos_ = p;
 				dragStartPos_ = p;
-				dragStartValue_ = ev.pitch;
+				dragStartValue_ = ev.pitch[voice >= 0 ? voice : 0];
 				if (p.x > x1 - 6.f)
 					dragMode_ = 2;
 				else if (p.y > box.size.y - 18.f)
@@ -2278,6 +2384,7 @@ struct SampleGateEditor : Widget {
 			}
 		} else if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_RELEASE) {
 			dragNote_ = -1;
+			dragVoice_ = -1;
 		}
 	}
 
@@ -2302,10 +2409,13 @@ struct SampleGateEditor : Widget {
 		}
 
 		if (dragMode_ == 1) {
+			if (dragVoice_ < 0 || dragVoice_ >= ev.voices)
+				return;
 			float pitch = dragStartValue_ + (dragStartPos_.y - p.y) / (box.size.y - 18.f) * 8.f;
 			if (module_->templateSnapSemitones_ && !(APP->window->getMods() & RACK_MOD_CTRL))
 				pitch = std::round(pitch * 12.f) / 12.f;
-			ev.pitch = clampF(pitch, -4.f, 4.f);
+			// Only this voice changes; start, duration and gate stay shared.
+			ev.pitch[dragVoice_] = clampF(pitch, -4.f, 4.f);
 		} else if (dragMode_ == 4) {
 			float start = snapPhase(xToPhase(p.x));
 			float end = ev.start + ev.duration;
@@ -2324,40 +2434,56 @@ struct SampleGateEditor : Widget {
 
 	void onDragEnd(const DragEndEvent& e) override {
 		dragNote_ = -1;
+		dragVoice_ = -1;
 	}
 
-	void deleteNote(int n) {
+	void deleteNote(int n, int voice = -1) {
 		if (!module_ || n < 0 || n >= notes()) return;
+		SampleGate::NoteEvent& ev = module_->template_[n];
+		if (voice >= 0 && voice < ev.voices && ev.voices > 1) {
+			// Remove just this voice; the rest of the chord keeps its timing.
+			for (int v = voice; v < ev.voices - 1; v++)
+				ev.pitch[v] = ev.pitch[v + 1];
+			ev.voices--;
+			ev.pitch[ev.voices] = 0.f;
+			hoverVoice_ = -1;
+			return;
+		}
+		// Deleting the last remaining voice (or clicking the gate strip)
+		// removes the whole event.
 		for (int i = n; i < notes() - 1; i++)
 			module_->template_[i] = module_->template_[i + 1];
 		module_->templateNoteCount_--;
 		module_->templateValid_ = module_->templateNoteCount_ > 0;
 		hoverNote_ = -1;
+		hoverVoice_ = -1;
 	}
 
 	void onDoubleClick(const DoubleClickEvent& e) override {
 		if (!module_ || !visible) return;
-		deleteNote(hoverNote_);
+		deleteNote(hoverNote_, hoverVoice_);
 	}
 
 	void onHoverKey(const HoverKeyEvent& e) override {
 		if (!module_ || !visible) return;
 		if ((e.key == GLFW_KEY_DELETE || e.key == GLFW_KEY_BACKSPACE) && e.action == GLFW_PRESS) {
-			deleteNote(hoverNote_);
+			deleteNote(hoverNote_, hoverVoice_);
 			e.consume(this);
 		}
 	}
 
 	void onHover(const HoverEvent& e) override {
 		if (!module_ || !visible) return;
-		Vec p = e.pos.minus(box.pos);
-		hoverNote_ = noteAt(p.x, p.y);
+		// Position events are already local to this widget in Rack.
+		Vec p = e.pos;
+		hoverNote_ = noteAt(p.x, p.y, &hoverVoice_);
 		e.consume(this);
 	}
 
 	void onHoverScroll(const HoverScrollEvent& e) override {
 		if (!module_) return;
-		Vec p = e.pos.minus(box.pos);
+		// Position events are already local to this widget in Rack.
+		Vec p = e.pos;
 		if (APP->window->getMods() & RACK_MOD_CTRL) {
 			float phase = xToPhase(p.x);
 			if (e.scrollDelta.y > 0)
