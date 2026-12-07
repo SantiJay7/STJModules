@@ -104,6 +104,9 @@ struct SampleGate : Module {
 	float wavSampleRate_ = 48000.f;
 	std::string sampleName_;
 	std::string samplePath_;
+	// Peak-normalize the sample to full scale. Applied when the option is
+	// switched on, after each recording and when loading a WAV file.
+	bool normalizeAudio_ = false;
 
 	double pos_ = 0.0;
 	bool playing_ = false;
@@ -267,6 +270,18 @@ struct SampleGate : Module {
 	int clockPeriodCount_ = 0;
 	float syncRate_ = 1.f;
 
+	// Quantized audio recording. With Quantize Record enabled, REC arms the
+	// recorder: capture starts on the next bar (time 1) of the incoming clock
+	// and stops automatically after clockSyncBeats_ beats. This replaces a
+	// pre-roll countdown with a musically aligned start and length.
+	bool quantizeRecord_ = false;
+	bool recordWaitBar_ = false;
+	bool recordQuantized_ = false;
+	int recordPulseCount_ = 0;
+	int recordPulseTarget_ = 0;
+	// Clock pulses within the current bar. 0 means the next edge is time 1.
+	int clockBarPulse_ = 0;
+
 	// Time-stretch playback. 0 = tape/varispeed, 1 = WSOLA, 2 = phase vocoder.
 	int stretchMode_ = 0;
 	SGStretcher stretcher_;
@@ -330,6 +345,7 @@ struct SampleGate : Module {
 		clockSinceEdge_ = 0.0;
 		clockPeriodPos_ = 0;
 		clockPeriodCount_ = 0;
+		clockBarPulse_ = 0;
 	}
 
 	double clockMedianPeriod() {
@@ -696,12 +712,16 @@ struct SampleGate : Module {
 	}
 	void stopRecording() {
 		std::lock_guard<std::recursive_mutex> lock(mutex_);
+		recordWaitBar_ = false;
+		recordQuantized_ = false;
 		if (!recording_) return;
 		recording_ = false;
 		int f = (int)(samples_.size() / 2);
 		if (f > 0) {
 			sampleFrames_ = (float)f;
 			sampleName_ = "Recorded";
+			if (normalizeAudio_)
+				normalizeSample();
 		} else {
 			sampleFrames_ = 0.f;
 			sampleName_.clear();
@@ -709,6 +729,26 @@ struct SampleGate : Module {
 		pos_ = 0.0;
 		playing_ = false;
 		resetConverter();
+	}
+
+	// Scale the whole sample so its loudest frame reaches full scale. Both
+	// channels share one gain, so the stereo balance is preserved. Silent or
+	// already normalized samples are left untouched.
+	void normalizeSample() {
+		std::lock_guard<std::recursive_mutex> lock(mutex_);
+		if (samples_.empty())
+			return;
+		float peak = 0.f;
+		for (size_t i = 0; i < samples_.size(); i++)
+			peak = std::max(peak, std::fabs(samples_[i]));
+		if (peak < 1e-6f)
+			return;
+		float gain = 1.f / peak;
+		if (std::fabs(gain - 1.f) < 1e-4f)
+			return;
+		for (size_t i = 0; i < samples_.size(); i++)
+			samples_[i] = clampF(samples_[i] * gain, -1.f, 1.f);
+		stretchNeedsReset_ = true;
 	}
 	// PLAY is the only transport that starts the sample. LOOP is a mode:
 	// it makes playback repeat while PLAY is running, but never starts it.
@@ -1026,6 +1066,10 @@ struct SampleGate : Module {
 				pos_ = resetMarkersOnLoad ? 0.0 : (double)startFrame();
 				resetPitchTracking();
 				resetConverter();
+				recordWaitBar_ = false;
+				recordQuantized_ = false;
+				if (normalizeAudio_)
+					normalizeSample();
 			}
 			return true;
 		} catch (std::exception&) {
@@ -1058,6 +1102,8 @@ struct SampleGate : Module {
 		pos_ = 0.0;
 		playing_ = false;
 		recording_ = false;
+		recordWaitBar_ = false;
+		recordQuantized_ = false;
 		setParam(REC_PARAM, 0.f);
 		setParam(PLAY_PARAM, 0.f);
 		setParam(LOOP_PARAM, 0.f);
@@ -1480,8 +1526,24 @@ struct SampleGate : Module {
 		if (newLoop != loopOn) setParam(LOOP_PARAM, newLoop ? 1.f : 0.f);
 
 		if (newRec != prevRec) {
-			if (newRec) startRecording(args.sampleRate);
-			else stopRecording();
+			if (newRec) {
+				if (quantizeRecord_ && inputs[CLOCK_INPUT].isConnected()) {
+					// Arm only: the capture starts on the next bar time 1.
+					// REC stays lit so the pending state is visible.
+					recordWaitBar_ = true;
+					recordQuantized_ = false;
+				} else {
+					startRecording(args.sampleRate);
+				}
+			} else {
+				stopRecording();
+			}
+		}
+		if (recordWaitBar_ && (!quantizeRecord_ || !inputs[CLOCK_INPUT].isConnected())) {
+			// Quantizing needs a clock. If it is switched off or disconnected
+			// while armed, record immediately instead of waiting forever.
+			recordWaitBar_ = false;
+			startRecording(args.sampleRate);
 		}
 		if (newPlay != prevPlay) {
 			if (newPlay) startPlayback();
@@ -1534,14 +1596,40 @@ struct SampleGate : Module {
 			clockSinceEdge_ = 0.0;
 			clockPeriodCount_ = 0;
 			clockPeriodPos_ = 0;
+			clockBarPulse_ = 0;
 		} else if (clockPeriodCount_ > 0) {
 			double period = clockMedianPeriod();
 			if (period > 0.0 && clockSinceEdge_ > period * 2.5 + 0.1)
 				clockActive_ = false;
 		}
+		// Bar tracking and quantized recording. The edge that starts a capture
+		// is the downbeat itself and is not counted; after clockSyncBeats_
+		// beats the next clock edge closes the recording, so the sample is
+		// exactly the selected length. RESET marks the next edge as time 1.
+		if (clockEdge) {
+			int pulsesPerBar = std::max(1, clockPpqn_ * 4);
+			bool barStart = (clockBarPulse_ == 0);
+			clockBarPulse_ = (clockBarPulse_ + 1) % pulsesPerBar;
+			if (recordWaitBar_) {
+				if (barStart) {
+					startRecording(args.sampleRate);
+					recordWaitBar_ = false;
+					recordQuantized_ = true;
+					recordPulseCount_ = 0;
+					recordPulseTarget_ = std::max(1, clockSyncBeats_) * std::max(1, clockPpqn_);
+				}
+			} else if (recording_ && recordQuantized_) {
+				recordPulseCount_++;
+				if (recordPulseCount_ >= recordPulseTarget_) {
+					setParam(REC_PARAM, 0.f);
+					stopRecording();
+				}
+			}
+		}
 		// Reset/gate inputs.
 		if (inputs[RESET_INPUT].isConnected() && resetTrig_.process(rescale(inputs[RESET_INPUT].getVoltage(), 0.1f, 1.f, 0.f, 1.f))) {
 			pos_ = (double)startFrame();
+			clockBarPulse_ = 0;
 		}
 		if (clockEdge && clockMode_ == 1) {
 			retrigger();
@@ -1600,6 +1688,10 @@ struct SampleGate : Module {
 				setParam(REC_PARAM, 0.f);
 				stopRecording();
 			}
+		} else if (recordWaitBar_) {
+			// While armed for the next bar, monitor the input like REC does.
+			outL = inL;
+			outR = inR;
 		} else if ((playing_ || audition) && !samples_.empty()) {
 			int f = frames();
 			int s = audition ? auditionFrameStart() : startFrame();
@@ -2082,6 +2174,8 @@ struct SampleGate : Module {
 		json_object_set_new(rootJ, "clockMode", json_integer(clockMode_));
 		json_object_set_new(rootJ, "clockSyncBeats", json_integer(clockSyncBeats_));
 		json_object_set_new(rootJ, "clockPpqn", json_integer(clockPpqn_));
+		json_object_set_new(rootJ, "normalizeAudio", json_boolean(normalizeAudio_));
+		json_object_set_new(rootJ, "quantizeRecord", json_boolean(quantizeRecord_));
 		json_object_set_new(rootJ, "stretchMode", json_integer(stretchMode_));
 		json_object_set_new(rootJ, "gateDuration", json_real(gateDuration_));
 		json_object_set_new(rootJ, "chordVoices", json_integer(chordVoices_));
@@ -2135,6 +2229,12 @@ struct SampleGate : Module {
 			if (v == 1 || v == 2 || v == 4 || v == 8 || v == 24)
 				clockPpqn_ = v;
 		}
+		json_t* normalizeJ = json_object_get(rootJ, "normalizeAudio");
+		if (normalizeJ)
+			normalizeAudio_ = json_boolean_value(normalizeJ);
+		json_t* quantizeJ = json_object_get(rootJ, "quantizeRecord");
+		if (quantizeJ)
+			quantizeRecord_ = json_boolean_value(quantizeJ);
 		json_t* stretchModeJ = json_object_get(rootJ, "stretchMode");
 		if (stretchModeJ) {
 			int v = (int)json_integer_value(stretchModeJ);
@@ -2884,6 +2984,29 @@ struct SampleGateWidget : ModuleWidget {
 	void openPianoRoll();
 	void closePianoRoll();
 
+	// Clickable Normalize checkbox in the bottom strip of the audio window.
+	// The hit area also covers its label, like the editor's buttons.
+	Rect normalizeCheckBox() const {
+		return Rect(Vec(19.f, 131.f), Vec(8.f, 8.f));
+	}
+	Rect normalizeCheckHit() const {
+		return Rect(Vec(15.f, 126.f), Vec(100.f, 16.f));
+	}
+
+	void onButton(const ButtonEvent& e) override {
+		SampleGate* m = module_;
+		if (m && e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_PRESS && normalizeCheckHit().contains(e.pos)) {
+			std::lock_guard<std::recursive_mutex> lock(m->mutex_);
+			m->normalizeAudio_ = !m->normalizeAudio_;
+			// Enabling the option also normalizes the sample already loaded.
+			if (m->normalizeAudio_)
+				m->normalizeSample();
+			e.consume(this);
+			return;
+		}
+		ModuleWidget::onButton(e);
+	}
+
 	void draw(const DrawArgs& args) override {
 		ModuleWidget::draw(args);
 		NVGcontext* vg = args.vg;
@@ -2908,6 +3031,7 @@ struct SampleGateWidget : ModuleWidget {
 		NVGcolor gold = nvgRGB(0xe8, 0xb3, 0x4a);
 		NVGcolor light = nvgRGB(0xdf, 0xdf, 0xe9);
 		NVGcolor dim = nvgRGB(0x9a, 0x9a, 0xa8);
+		NVGcolor cyan = nvgRGB(0x46, 0xc8, 0xd9);
 
 		// Title.
 		text(135.f, 11.f, "SampleGate", gold, 10.f);
@@ -2934,6 +3058,7 @@ struct SampleGateWidget : ModuleWidget {
 		};
 		outRing(201, 42);
 		outRing(238, 42);
+		outRing(160, 342);
 		outRing(198, 342);
 		outRing(235, 342);
 
@@ -2977,6 +3102,8 @@ struct SampleGateWidget : ModuleWidget {
 		int nSamples = 0, frames = 0;
 		bool sampleOk = false, recording = false, playing = false;
 		bool clockConnected = false, clockActive = false;
+		bool normalizeOn = false, qPending = false, qRecording = false;
+		int qPulseCount = 0, qPpqn = 1;
 		float clockBpm = 0.f, clockPulse = 0.f, clockSyncRatio = 1.f;
 		int clockMode = 0, clockSyncBeats = 4;
 		double playPos = 0.0;
@@ -2985,9 +3112,11 @@ struct SampleGateWidget : ModuleWidget {
 		float waveMin[232] = {};
 		float waveMax[232] = {};
 		float x0 = dx + 8.f, x1 = dx + dw - 8.f;
-		float y0 = waveTop + 27.f, y1 = waveBottom - 8.f;
+		// The bottom strip of the audio window holds the Normalize checkbox
+		// and the Quantize Record status, so the waveform ends above it.
+		float y0 = waveTop + 27.f, y1 = waveBottom - 16.f;
 		float w = x1 - x0, h = y1 - y0, cy = (y0 + y1) * 0.5f;
-		float markerTop = waveTop + 5.f, markerBottom = waveBottom - 5.f;
+		float markerTop = waveTop + 5.f, markerBottom = waveBottom - 16.f;
 
 		if (m) {
 			std::lock_guard<std::recursive_mutex> lock(m->mutex_);
@@ -3002,6 +3131,11 @@ struct SampleGateWidget : ModuleWidget {
 			sampleName = m->sampleName_;
 			clockConnected = m->inputs[SampleGate::CLOCK_INPUT].isConnected();
 			clockActive = m->clockActive_;
+			normalizeOn = m->normalizeAudio_;
+			qPending = m->recordWaitBar_;
+			qRecording = recording && m->recordQuantized_;
+			qPulseCount = m->recordPulseCount_;
+			qPpqn = m->clockPpqn_;
 			clockBpm = m->clockBpm_;
 			clockPulse = m->clockPulse_;
 			clockMode = m->clockMode_;
@@ -3105,6 +3239,37 @@ struct SampleGateWidget : ModuleWidget {
 			float nameY = clockConnected ? dy + 20.f : dy + 14.f;
 			fittedText(135, nameY, sampleName.c_str(), light, 7.f, dw - 18.f);
 		}
+
+		// Bottom strip of the audio window: Normalize checkbox on the left,
+		// Quantize Record status on the right.
+		Rect nc = normalizeCheckBox();
+		nvgBeginPath(vg);
+		nvgRoundedRect(vg, nc.pos.x, nc.pos.y, nc.size.x, nc.size.y, 1.5f);
+		nvgFillColor(vg, normalizeOn ? nvgRGBA(0x46, 0xc8, 0xd9, 0x40) : nvgRGBA(0xff, 0xff, 0xff, 0x08));
+		nvgFill(vg);
+		nvgStrokeColor(vg, normalizeOn ? cyan : nvgRGB(0x5a, 0x5a, 0x6e));
+		nvgStrokeWidth(vg, 1.f);
+		nvgStroke(vg);
+		if (normalizeOn) {
+			nvgBeginPath(vg);
+			nvgMoveTo(vg, nc.pos.x + 1.8f, nc.pos.y + 4.2f);
+			nvgLineTo(vg, nc.pos.x + 3.6f, nc.pos.y + 6.2f);
+			nvgLineTo(vg, nc.pos.x + 6.4f, nc.pos.y + 1.8f);
+			nvgStrokeColor(vg, cyan);
+			nvgStrokeWidth(vg, 1.4f);
+			nvgStroke(vg);
+		}
+		textLeft(nc.pos.x + 12.f, nc.pos.y + nc.size.y * 0.5f, "Normalize audio", normalizeOn ? light : dim, 6.5f);
+		if (qPending) {
+			textRight(dx + dw - 8.f, waveBottom - 7.f, "Q-REC: next bar", gold, 6.5f);
+		} else if (qRecording) {
+			int totalBeats = std::max(1, clockSyncBeats);
+			int beatsDone = qPulseCount / std::max(1, qPpqn);
+			std::string q = totalBeats >= 4
+				? string::f("Q-REC %d/%d bars", beatsDone / 4 + 1, totalBeats / 4)
+				: string::f("Q-REC %d/%d beats", beatsDone + 1, totalBeats);
+			textRight(dx + dw - 8.f, waveBottom - 7.f, q.c_str(), nvgRGB(0xff, 0x60, 0x60), 6.5f);
+		}
 		if (clockConnected) {
 			std::string left;
 			std::string length = sgSyncLengthName(clockSyncBeats);
@@ -3183,15 +3348,17 @@ struct SampleGateWidget : ModuleWidget {
 			nvgRestore(vg);
 		}
 
-		if (recording) {
+		if (recording || qPending) {
+			// Red while capturing, gold while Q-REC waits for the next bar.
+			NVGcolor recColor = recording ? nvgRGB(0xe0, 0x3a, 0x3a) : gold;
 			nvgBeginPath(vg);
 			nvgRoundedRect(vg, dx, dy, dw, dh, 3.f);
-			nvgStrokeColor(vg, nvgRGB(0xe0, 0x3a, 0x3a));
+			nvgStrokeColor(vg, recColor);
 			nvgStrokeWidth(vg, 2.f);
 			nvgStroke(vg);
 			nvgBeginPath(vg);
 			nvgCircle(vg, dx + 10.f, dy + 10.f, 3.f);
-			nvgFillColor(vg, nvgRGB(0xff, 0x40, 0x40));
+			nvgFillColor(vg, recording ? nvgRGB(0xff, 0x40, 0x40) : gold);
 			nvgFill(vg);
 		}
 
@@ -3364,6 +3531,11 @@ struct SampleGateWidget : ModuleWidget {
 						[=]() { return m->clockSyncBeats_ == b; }, [=]() { m->clockSyncBeats_ = b; }));
 				}
 			}));
+			// Quantized audio recording: REC waits for the next bar time 1 and
+			// stops after the Sync length selected above. No pre-roll count.
+			menu->addChild(createCheckMenuItem("Quantize Record", sgSyncLengthName(m->clockSyncBeats_),
+				[=]() { return m->quantizeRecord_; },
+				[=]() { m->quantizeRecord_ = !m->quantizeRecord_; }));
 			menu->addChild(createSubmenuItem("Clock PPQN", clockPpqnText(), [=](ui::Menu* menu) {
 				const int ppqns[5] = {1, 2, 4, 8, 24};
 				for (int i = 0; i < 5; i++) {

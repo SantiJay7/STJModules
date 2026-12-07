@@ -11,6 +11,11 @@ and derive a V/Oct pitch CV and a Gate from the audio.
 - **REC** records the signal patched to **IN L / IN R** (up to 30 seconds).
   A new recording replaces the current sample.
 - If only one input is patched, it is copied to both channels.
+- **Normalize audio** is the checkbox in the bottom-left corner of the audio
+  display. When enabled, the current sample is peak-normalized to full scale
+  immediately, and every new recording or loaded WAV is normalized too. Both
+  channels share one gain, so the stereo balance is preserved. Silent samples
+  are left untouched. The setting is stored in the patch.
 - Recorded samples are kept only for the current session: they are not stored
   in the patch. Loaded WAV files are restored from their path when the patch
   is reopened.
@@ -49,6 +54,17 @@ Supported WAV formats: 8/16/24/32-bit PCM and 32-bit float.
 - Clock PPQN (1, 2, 4, 8 or 24), the sync length and the clock mode are set in
   the module context menu. **Retrigger** restores the old per-pulse restart
   behavior; **Ignore** disables the clock.
+- **Quantize Record** (context menu) replaces a count-in with a quantized
+  capture. With a clock patched, pressing **REC** arms the recorder: the
+  display border turns gold and shows `Q-REC: next bar`. Recording starts on
+  the next bar (time 1) and stops automatically after the selected **Sync
+  length**, so the captured sample is exactly that number of beats/bars.
+  While recording, the display shows the bar/beat progress next to the
+  Normalize checkbox. Pressing **REC** again cancels the wait or stops the
+  capture early. **RESET** marks the next clock edge as bar 1; without RESET,
+  bars are counted from the first clock edge the module receives. With no
+  clock connected, **REC** records immediately as usual. The setting is stored
+  in the patch.
 - The playback engine can run in two tempo modes: **Tape** (varispeed, pitch
   follows the tempo) or **Drums (WSOLA)** (time-stretch, pitch is preserved by
   resampling). The context menu selects the mode and the display shows the
