@@ -227,7 +227,8 @@ struct SampleGate : Module {
 
 	// Polyphonic chord detection (Harmony). Up to 4 voices.
 	static constexpr int SG_MAX_CHORD_VOICES = 4;
-	int chordVoices_ = 4;
+	// Default to a single Harmony voice; the context menu can enable more.
+	int chordVoices_ = 1;
 	float chordVoct_[SG_MAX_CHORD_VOICES] = {};
 	int chordCount_ = 0;
 	float stableChordVoct_[SG_MAX_CHORD_VOICES] = {};
@@ -391,7 +392,8 @@ struct SampleGate : Module {
 	float gateDuration_ = 0.012f;
 
 	// Pitch sensitivity, 0..100 %. 0 = Stable (median of 5), 100 = Fast (1).
-	float pitchSensitivity_ = 0.f;
+	// New modules default to the fastest response; saved patches keep theirs.
+	float pitchSensitivity_ = 100.f;
 	int pitchHistoryLen() {
 		int n = 5 - (int)std::floor(pitchSensitivity_ / 25.f);
 		return clamp(n, 1, 5);

@@ -107,7 +107,7 @@ pitch is available at **V/OCT** and the activity/transient gate at **GATE**.
   notes and inserts a short retrigger gap on new onsets so ADSRs react. Pitch moves smaller than the deadband are ignored so waveform
   oscillation is not heard as a new note.
 - **HARMONY**: chord-oriented mode. Detects the strongest spectral peaks and
-  outputs up to **Harmony voices** (context menu, 1–4) as polyphonic V/Oct and
+  outputs up to **Harmony voices** (context menu, 1–4, default 1) as polyphonic V/Oct and
   GATE channels. The gate is global and fires on the same transient detector as
   Groove, with detected pitches quantized to semitone. This is a peak-based
   chord detector: it works best with clear, simultaneous notes.
@@ -221,7 +221,7 @@ the editor's undo history is not part of the patch.
   against stability: low values use a median of 5 estimates and reject more
   octave errors; high values use fewer estimates and follow short octave jumps
   and quick plucks better, at the cost of letting more octave errors through on
-  noisy timbres. Default 0 % (Stable).
+  noisy timbres. Default 100 % (Fast).
 - Sustained low notes (e.g. bass) are tracked too: the window resolves sub-94 Hz
   fundamentals and small (four-semitone) pitch moves.
 - Use Groove with drum loops or percussive material.
