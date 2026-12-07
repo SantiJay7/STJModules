@@ -161,6 +161,15 @@ private:
 	float accR_[WS_N] = {};
 	float tailL_[WS_N] = {};
 	float tailR_[WS_N] = {};
+	// Mono correlation data for the WSOLA similarity search. Precomputing the
+	// tail and, at the common rateRatio == 1, the whole search window avoids
+	// repeating two interpolated stereo reads for every candidate and point.
+	float tailMono_[WS_N - WS_HS] = {};
+	float searchMono_[2 * WS_SEARCH + (WS_N - WS_HS)] = {};
+	// Same idea for non-integer source rates, at one-source-frame resolution
+	// and with cheap interpolation inside the search. Fixed storage covers
+	// rate ratios up to 8 without allocating in the audio thread.
+	float searchWindow_[2 * WS_SEARCH + (WS_N - WS_HS) * 8 + 2] = {};
 
 	float rsL_[RS_BUF] = {};
 	float rsR_[RS_BUF] = {};
@@ -256,6 +265,10 @@ private:
 		return p;
 	}
 
+	float readSrcMono(double p) const {
+		return readSrc(p, 0) + readSrc(p, 1);
+	}
+
 	float readSrc(double p, int ch) const {
 		if (!src_.data || src_.frames <= 0 || src_.end <= src_.start)
 			return 0.f;
@@ -301,6 +314,7 @@ private:
 			if (j >= WS_HS) {
 				tailL_[j - WS_HS] = valL;
 				tailR_[j - WS_HS] = valR;
+				tailMono_[j - WS_HS] = valL + valR;
 			}
 		}
 	}
@@ -312,7 +326,7 @@ private:
 		std::memset(accR_ + (WS_N - WS_HS), 0, WS_HS * sizeof(float));
 	}
 
-	double search(double nominal) const {
+	double search(double nominal) {
 		double minPos = (double)src_.start;
 		double maxPos = (double)src_.end;
 		if (!src_.loop) {
@@ -322,6 +336,26 @@ private:
 		}
 		double bestPos = nominal;
 		float bestScore = -1e30f;
+
+		// At equal source/engine rates every candidate and correlation point
+		// is one source frame apart. Read that window once, then run the whole
+		// search on a small contiguous mono array instead of calling the
+		// interpolating stereo reader tens of thousands of times per grain.
+		const bool unitRate = std::fabs(src_.rateRatio - 1.f) < 1e-6f;
+		const bool windowedRate = !unitRate && src_.rateRatio > 0.f && src_.rateRatio <= 8.f;
+		if (unitRate) {
+			const int count = 2 * WS_SEARCH + (WS_N - WS_HS);
+			double base = nominal - (double)WS_SEARCH;
+			for (int i = 0; i < count; i++)
+				searchMono_[i] = readSrcMono(base + (double)i);
+		} else if (windowedRate) {
+			double maxX = (double)(2 * WS_SEARCH) + (double)(WS_N - WS_HS - 2) * (double)src_.rateRatio;
+			int count = (int)std::ceil(maxX) + 2;
+			double base = nominal - (double)WS_SEARCH;
+			for (int i = 0; i < count; i++)
+				searchWindow_[i] = readSrcMono(base + (double)i);
+		}
+
 		for (int d = -WS_SEARCH; d <= WS_SEARCH; d++) {
 			double cand = nominal + (double)d;
 			if (src_.loop)
@@ -330,12 +364,31 @@ private:
 				continue;
 			float corr = 0.f;
 			float energy = 1e-6f;
-			for (int i = 0; i < WS_N - WS_HS; i += 2) {
-				double p = cand + (double)i * (double)src_.rateRatio;
-				float a = readSrc(p, 0) + readSrc(p, 1);
-				float b = tailL_[i] + tailR_[i];
-				corr += a * b;
-				energy += a * a;
+			if (unitRate) {
+				const float* window = searchMono_ + (d + WS_SEARCH);
+				for (int i = 0; i < WS_N - WS_HS; i += 2) {
+					float a = window[i];
+					corr += a * tailMono_[i];
+					energy += a * a;
+				}
+			} else if (windowedRate) {
+				const float* window = searchWindow_;
+				const double step = 2.0 * (double)src_.rateRatio;
+				double x = (double)(d + WS_SEARCH);
+				for (int i = 0; i < WS_N - WS_HS; i += 2, x += step) {
+					int j = (int)x;
+					float frac = (float)(x - (double)j);
+					float a = window[j] + (window[j + 1] - window[j]) * frac;
+					corr += a * tailMono_[i];
+					energy += a * a;
+				}
+			} else {
+				for (int i = 0; i < WS_N - WS_HS; i += 2) {
+					double p = cand + (double)i * (double)src_.rateRatio;
+					float a = readSrcMono(p);
+					corr += a * tailMono_[i];
+					energy += a * a;
+				}
 			}
 			float score = corr / std::sqrt(energy);
 			if (score > bestScore) {
