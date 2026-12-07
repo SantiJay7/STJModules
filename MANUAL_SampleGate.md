@@ -16,9 +16,21 @@ and derive a V/Oct pitch CV and a Gate from the audio.
   immediately, and every new recording or loaded WAV is normalized too. Both
   channels share one gain, so the stereo balance is preserved. Silent samples
   are left untouched. The setting is stored in the patch.
-- Recorded samples are kept only for the current session: they are not stored
-  in the patch. Loaded WAV files are restored from their path when the patch
-  is reopened.
+- By default, recorded samples are kept only for the current session. Enable
+  **Save recording with patch** in the context menu to export each REC capture
+  as a standard stereo **24-bit WAV** and store its path in the patch. The first
+  time you enable it, SampleGate asks for a **recordings folder**; it can be an
+  external drive or any directory you prefer. Captures are grouped in a
+  subfolder named after the current patch, and the destination can be changed
+  later with **Recordings folder...**. These are ordinary WAV files, so they can
+  be reused in other patches or audio applications. If the destination is not
+  available, the recording stays in memory for the session and a warning is
+  shown.
+- This export applies **only to REC recordings**. Loaded or dropped WAV files
+  are never copied or overwritten: the patch keeps referencing their original
+  path, and Normalize only changes the audio in memory, not the file on disk.
+- Loaded WAV files and exported recordings are restored from their path when
+  the patch is reopened.
 
 Supported WAV formats: 8/16/24/32-bit PCM and 32-bit float.
 

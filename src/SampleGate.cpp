@@ -4,10 +4,13 @@
 #include <dsp/digital.hpp>
 #include <dsp/fft.hpp>
 #include <ui/Slider.hpp>
+#include <patch.hpp>
 #include <GLFW/glfw3.h>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <cctype>
+#include <ctime>
 #include <exception>
 #include <functional>
 #include <vector>
@@ -56,6 +59,90 @@ static std::string sgSyncLengthName(int beats) {
 	int bars = beats / 4;
 	if (bars == 1) return "1 BAR";
 	return std::to_string(bars) + " BARS";
+}
+
+// Optional recording export. The destination is a per-user preference, not a
+// patch setting: it can point to an external drive and is shared by every
+// SampleGate instance. Only audio captured with REC is written there; loaded
+// WAV files are never copied or overwritten.
+static std::string sgRecordingSettingsPath() {
+	return system::join(asset::user(""), "STJModules-recordings.json");
+}
+
+static std::string sgRecordingBasePath() {
+	json_error_t error;
+	json_t* rootJ = json_load_file(sgRecordingSettingsPath().c_str(), 0, &error);
+	if (!rootJ)
+		return "";
+	const char* path = json_string_value(json_object_get(rootJ, "recordingPath"));
+	std::string result = path ? path : "";
+	json_decref(rootJ);
+	return result;
+}
+
+static bool sgSetRecordingBasePath(const std::string& path) {
+	json_t* rootJ = json_object();
+	json_object_set_new(rootJ, "recordingPath", json_string(path.c_str()));
+	int result = json_dump_file(rootJ, sgRecordingSettingsPath().c_str(), JSON_INDENT(2));
+	json_decref(rootJ);
+	return result == 0;
+}
+
+static std::string sgSafeFileName(std::string name) {
+	for (char& c : name) {
+		unsigned char u = (unsigned char)c;
+		if (!std::isalnum(u) && c != '-' && c != '_')
+			c = '_';
+	}
+	if (name.empty())
+		name = "Unsaved";
+	return name;
+}
+
+static void sgAppendU16(std::vector<uint8_t>& data, uint16_t v) {
+	data.push_back(v & 0xff);
+	data.push_back((v >> 8) & 0xff);
+}
+static void sgAppendU32(std::vector<uint8_t>& data, uint32_t v) {
+	data.push_back(v & 0xff);
+	data.push_back((v >> 8) & 0xff);
+	data.push_back((v >> 16) & 0xff);
+	data.push_back((v >> 24) & 0xff);
+}
+static void sgAppendTag(std::vector<uint8_t>& data, const char* tag) {
+	data.insert(data.end(), tag, tag + 4);
+}
+
+// Standard stereo 24-bit PCM WAV, readable by Rack and by other audio apps.
+static void sgWriteRecordingWav(const std::string& path, const std::vector<float>& samples, int sampleRate) {
+	if (samples.empty() || sampleRate <= 0)
+		throw std::runtime_error("No audio to save");
+	size_t frames = samples.size() / 2;
+	uint32_t dataBytes = (uint32_t)(frames * 6); // two channels, 3 bytes each
+	std::vector<uint8_t> data;
+	data.reserve(44 + dataBytes);
+	sgAppendTag(data, "RIFF");
+	sgAppendU32(data, 36 + dataBytes);
+	sgAppendTag(data, "WAVE");
+	sgAppendTag(data, "fmt ");
+	sgAppendU32(data, 16);
+	sgAppendU16(data, 1); // PCM
+	sgAppendU16(data, 2);
+	sgAppendU32(data, (uint32_t)sampleRate);
+	sgAppendU32(data, (uint32_t)sampleRate * 6);
+	sgAppendU16(data, 6);
+	sgAppendU16(data, 24);
+	sgAppendTag(data, "data");
+	sgAppendU32(data, dataBytes);
+	for (size_t i = 0; i < frames * 2; i++) {
+		float v = samples[i];
+		v = v < -1.f ? -1.f : (v > 1.f ? 1.f : v);
+		uint32_t u = (uint32_t)(int32_t)std::lround(v * 8388607.0);
+		data.push_back(u & 0xff);
+		data.push_back((u >> 8) & 0xff);
+		data.push_back((u >> 16) & 0xff);
+	}
+	system::writeFile(path, data);
 }
 
 struct SampleGate : Module {
@@ -107,6 +194,12 @@ struct SampleGate : Module {
 	// Peak-normalize the sample to full scale. Applied when the option is
 	// switched on, after each recording and when loading a WAV file.
 	bool normalizeAudio_ = false;
+	// Optional export of REC captures as WAV files referenced by the patch.
+	// The actual disk write is deferred to the UI thread; only the flag and a
+	// generation counter cross from the audio thread.
+	bool saveRecordingWithPatch_ = false;
+	bool recordingSavePending_ = false;
+	uint64_t recordingGeneration_ = 0;
 
 	double pos_ = 0.0;
 	bool playing_ = false;
@@ -696,6 +789,8 @@ struct SampleGate : Module {
 	void startRecording(float sampleRate) {
 		std::lock_guard<std::recursive_mutex> lock(mutex_);
 		if (recording_) return;
+		recordingGeneration_++;
+		recordingSavePending_ = false;
 		samples_.clear();
 		size_t maxFrames = (size_t)(SG_MAX_RECORD_SECONDS * sampleRate);
 		if (maxFrames > 0) samples_.reserve(maxFrames * 2);
@@ -722,6 +817,8 @@ struct SampleGate : Module {
 			sampleName_ = "Recorded";
 			if (normalizeAudio_)
 				normalizeSample();
+			if (saveRecordingWithPatch_)
+				recordingSavePending_ = true;
 		} else {
 			sampleFrames_ = 0.f;
 			sampleName_.clear();
@@ -749,6 +846,68 @@ struct SampleGate : Module {
 		for (size_t i = 0; i < samples_.size(); i++)
 			samples_[i] = clampF(samples_[i] * gain, -1.f, 1.f);
 		stretchNeedsReset_ = true;
+	}
+
+	// Called from SampleGateWidget::step(), never from process(). Returns true
+	// if a pending capture was handled; `error` is set when it could not be
+	// written. The audio buffer is copied under the lock, but the disk write
+	// itself happens without it so the audio thread is not held by disk I/O.
+	bool processPendingRecordingSave(std::string& error) {
+		error.clear();
+		std::vector<float> audio;
+		float sampleRate = 0.f;
+		uint64_t generation = 0;
+		{
+			std::lock_guard<std::recursive_mutex> lock(mutex_);
+			if (!recordingSavePending_)
+				return false;
+			recordingSavePending_ = false;
+			if (samples_.empty())
+				return false;
+			audio = samples_;
+			sampleRate = wavSampleRate_;
+			generation = recordingGeneration_;
+		}
+
+		std::string base = sgRecordingBasePath();
+		if (base.empty()) {
+			error = "SampleGate: choose a recordings folder in the module menu first. The recording is still available for this session.";
+			return true;
+		}
+		std::string project = "Unsaved";
+		if (APP && APP->patch && !APP->patch->path.empty())
+			project = system::getStem(APP->patch->path);
+		project = sgSafeFileName(project);
+
+		char stamp[32] = {};
+		std::time_t now = std::time(NULL);
+		std::tm tmNow = {};
+		if (std::tm* tmPtr = std::localtime(&now))
+			tmNow = *tmPtr;
+		std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &tmNow);
+		std::string filename = string::f("%s-SampleGate-%lld-%s-r%llu.wav",
+			project.c_str(), (long long)id, stamp, (unsigned long long)generation);
+		std::string path = system::join(system::join(base, project), filename);
+		try {
+			system::createDirectories(system::join(base, project));
+			sgWriteRecordingWav(path, audio, (int)std::lround(sampleRate));
+		} catch (const std::exception& e) {
+			error = string::f("SampleGate: could not save the recording: %s", e.what());
+			WARN("%s", error.c_str());
+			return true;
+		}
+
+		{
+			std::lock_guard<std::recursive_mutex> lock(mutex_);
+			// If another recording or a WAV load started meanwhile, keep the
+			// exported file but do not attach it to the newer audio.
+			if (generation == recordingGeneration_ && !samples_.empty()) {
+				samplePath_ = path;
+				sampleName_ = filename;
+			}
+		}
+		INFO("SampleGate: recording saved to %s", path.c_str());
+		return true;
 	}
 	// PLAY is the only transport that starts the sample. LOOP is a mode:
 	// it makes playback repeat while PLAY is running, but never starts it.
@@ -1048,6 +1207,8 @@ struct SampleGate : Module {
 
 			{
 				std::lock_guard<std::recursive_mutex> lock(mutex_);
+				recordingGeneration_++;
+				recordingSavePending_ = false;
 				samples_.swap(newSamples);
 				sampleFrames_ = (float)frameCount;
 				wavSampleRate_ = (float)sampleRate;
@@ -1094,6 +1255,8 @@ struct SampleGate : Module {
 
 	void clearSample() {
 		std::lock_guard<std::recursive_mutex> lock(mutex_);
+		recordingGeneration_++;
+		recordingSavePending_ = false;
 		samples_.clear();
 		sampleFrames_ = 0.f;
 		wavSampleRate_ = 48000.f;
@@ -2167,8 +2330,9 @@ struct SampleGate : Module {
 	json_t* dataToJson() override {
 		std::lock_guard<std::recursive_mutex> lock(mutex_);
 		json_t* rootJ = json_object();
-		// Only the path is persisted. Embedding every audio frame made patches
-		// enormous; recorded samples intentionally do not survive a reload yet.
+		// Only the path is persisted. Loaded WAVs and REC captures exported
+		// with "Save recording with patch" are restored from disk; recordings
+		// without that option remain session-only instead of bloating patches.
 		if (!samplePath_.empty())
 			json_object_set_new(rootJ, "samplePath", json_string(samplePath_.c_str()));
 		json_object_set_new(rootJ, "clockMode", json_integer(clockMode_));
@@ -2176,6 +2340,7 @@ struct SampleGate : Module {
 		json_object_set_new(rootJ, "clockPpqn", json_integer(clockPpqn_));
 		json_object_set_new(rootJ, "normalizeAudio", json_boolean(normalizeAudio_));
 		json_object_set_new(rootJ, "quantizeRecord", json_boolean(quantizeRecord_));
+		json_object_set_new(rootJ, "saveRecordingWithPatch", json_boolean(saveRecordingWithPatch_));
 		json_object_set_new(rootJ, "stretchMode", json_integer(stretchMode_));
 		json_object_set_new(rootJ, "gateDuration", json_real(gateDuration_));
 		json_object_set_new(rootJ, "chordVoices", json_integer(chordVoices_));
@@ -2235,6 +2400,9 @@ struct SampleGate : Module {
 		json_t* quantizeJ = json_object_get(rootJ, "quantizeRecord");
 		if (quantizeJ)
 			quantizeRecord_ = json_boolean_value(quantizeJ);
+		json_t* saveRecJ = json_object_get(rootJ, "saveRecordingWithPatch");
+		if (saveRecJ)
+			saveRecordingWithPatch_ = json_boolean_value(saveRecJ);
 		json_t* stretchModeJ = json_object_get(rootJ, "stretchMode");
 		if (stretchModeJ) {
 			int v = (int)json_integer_value(stretchModeJ);
@@ -3500,12 +3668,68 @@ struct SampleGateWidget : ModuleWidget {
 		}
 	}
 
+	void step() override {
+		ModuleWidget::step();
+		if (!module_)
+			return;
+		// Export finished REC captures from the UI thread, never from the
+		// audio thread. An unavailable destination only produces a warning;
+		// the recording itself remains available for the session.
+		std::string error;
+		if (module_->processPendingRecordingSave(error) && !error.empty())
+			osdialog_message(OSDIALOG_WARNING, OSDIALOG_OK, error.c_str());
+	}
+
+	void chooseRecordingFolder() {
+		std::string dir = sgRecordingBasePath();
+		if (dir.empty())
+			dir = asset::user("");
+		char* pathC = osdialog_file(OSDIALOG_OPEN_DIR, dir.c_str(), NULL, NULL);
+		if (!pathC)
+			return;
+		std::string path = pathC;
+		free(pathC);
+		if (!path.empty() && !sgSetRecordingBasePath(path))
+			osdialog_message(OSDIALOG_WARNING, OSDIALOG_OK,
+				"SampleGate: could not save the recordings folder preference.");
+	}
+
+	void toggleSaveRecordingWithPatch() {
+		SampleGate* m = module_;
+		if (!m)
+			return;
+		bool enable = false;
+		{
+			std::lock_guard<std::recursive_mutex> lock(m->mutex_);
+			enable = !m->saveRecordingWithPatch_;
+		}
+		// The first enable asks where REC captures should be stored. Cancelling
+		// that dialog leaves the option off instead of saving to a hidden path.
+		if (enable && sgRecordingBasePath().empty()) {
+			chooseRecordingFolder();
+			if (sgRecordingBasePath().empty())
+				return;
+		}
+		std::lock_guard<std::recursive_mutex> lock(m->mutex_);
+		m->saveRecordingWithPatch_ = enable;
+	}
+
 	void appendContextMenu(ui::Menu* menu) override {
 		SampleGate* m = module_;
 		menu->addChild(createMenuItem("Load WAV file", m && m->hasSample() ? "loaded" : "",
 			[this]() { if (module_) module_->loadSampleDialog(); }));
 		menu->addChild(createMenuItem("Clear sample", m && m->hasSample() ? "loaded" : "",
 			[this]() { if (module_) module_->clearSample(); }));
+		if (m) {
+			menu->addChild(createCheckMenuItem("Save recording with patch", "",
+				[=]() { return m->saveRecordingWithPatch_; },
+				[this]() { toggleSaveRecordingWithPatch(); }));
+			std::string recDir = sgRecordingBasePath();
+			if (recDir.size() > 52)
+				recDir = "..." + recDir.substr(recDir.size() - 49);
+			menu->addChild(createMenuItem("Recordings folder...", recDir.empty() ? "not set" : recDir,
+				[this]() { chooseRecordingFolder(); }));
+		}
 
 		menu->addChild(new ui::MenuSeparator);
 		menu->addChild(createMenuLabel("Clock"));
