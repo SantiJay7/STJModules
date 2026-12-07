@@ -2921,6 +2921,29 @@ struct SGGateDurationQuantity : Quantity {
 
 struct SampleGateEditorOverlay;
 
+// Invisible clickable area for the Normalize checkbox in the audio window.
+// Handling the click in a child widget keeps Rack from treating it as the
+// start of a module drag, which used to move the module on a simple click.
+struct SampleGateNormalizeArea : widget::OpaqueWidget {
+	SampleGate* module_ = NULL;
+	explicit SampleGateNormalizeArea(SampleGate* module) : module_(module) {}
+
+	void onButton(const ButtonEvent& e) override {
+		if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_PRESS) {
+			if (module_) {
+				std::lock_guard<std::recursive_mutex> lock(module_->mutex_);
+				module_->normalizeAudio_ = !module_->normalizeAudio_;
+				// Enabling the option also normalizes the loaded sample.
+				if (module_->normalizeAudio_)
+					module_->normalizeSample();
+			}
+			e.consume(this);
+			return;
+		}
+		OpaqueWidget::onButton(e);
+	}
+};
+
 struct SampleGateWidget : ModuleWidget {
 	SampleGate* module_ = NULL;
 	SampleGateEditor* editor_ = NULL;
@@ -2974,6 +2997,11 @@ struct SampleGateWidget : ModuleWidget {
 		addOutput(createOutputCentered<PJ301MPort>(Vec(198, 342), module, SampleGate::V_OCT_OUT));
 		addOutput(createOutputCentered<PJ301MPort>(Vec(235, 342), module, SampleGate::GATE_OUT));
 
+		// Normalize checkbox hit area in the audio window.
+		SampleGateNormalizeArea* normalizeArea = new SampleGateNormalizeArea(module);
+		normalizeArea->box = normalizeCheckHit();
+		addChild(normalizeArea);
+
 		// CV template editor overlay (shown when FREEZE is on).
 		editor_ = new SampleGateEditor(module);
 		editor_->onEdit = [this]() { openPianoRoll(); };
@@ -2991,20 +3019,6 @@ struct SampleGateWidget : ModuleWidget {
 	}
 	Rect normalizeCheckHit() const {
 		return Rect(Vec(15.f, 126.f), Vec(100.f, 16.f));
-	}
-
-	void onButton(const ButtonEvent& e) override {
-		SampleGate* m = module_;
-		if (m && e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_PRESS && normalizeCheckHit().contains(e.pos)) {
-			std::lock_guard<std::recursive_mutex> lock(m->mutex_);
-			m->normalizeAudio_ = !m->normalizeAudio_;
-			// Enabling the option also normalizes the sample already loaded.
-			if (m->normalizeAudio_)
-				m->normalizeSample();
-			e.consume(this);
-			return;
-		}
-		ModuleWidget::onButton(e);
 	}
 
 	void draw(const DrawArgs& args) override {

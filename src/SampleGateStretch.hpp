@@ -31,6 +31,7 @@ public:
 		mode_ = mode;
 		src_ = src;
 		ta_ = (double)startFrame;
+		nominalPos_ = (double)startFrame;
 		started_ = false;
 		sourceDone_ = false;
 		finished_ = false;
@@ -129,6 +130,11 @@ private:
 	Mode mode_ = TAPE;
 	Source src_;
 	double ta_ = 0.0;
+	// Ideal source position, advanced by exactly one hop per grain. WSOLA's
+	// similarity search may move ta_ a few samples for phase alignment, but
+	// using that aligned position as the next nominal would accumulate tempo
+	// drift on periodic material.
+	double nominalPos_ = 0.0;
 	bool started_ = false;
 	bool sourceDone_ = false;
 	bool finished_ = false;
@@ -279,14 +285,17 @@ private:
 			addPvFrame(pos, first, tempo);
 			return;
 		}
-		float tm = tempo * src_.rateRatio;
+		// WSOLA preserves pitch by reading every grain at the source's natural
+		// rate. Only the hop between grains follows the tempo. Scaling this
+		// read by `tempo` would turn the stretcher into varispeed and would
+		// also skew the overlap-add windows.
+		(void)tempo;
+		const double step = (double)src_.rateRatio;
 		for (int j = 0; j < WS_N; j++) {
-			double srcPos = pos + (double)j * (double)tm;
+			double srcPos = pos + (double)j * step;
 			float valL = readSrc(srcPos, 0);
 			float valR = readSrc(srcPos, 1);
-			double widx = (double)j * (double)tm;
-			int idx = (int)(widx < 0.0 ? 0.0 : (widx > (double)(WS_N - 1) ? (double)(WS_N - 1) : widx));
-			float w = first ? (j < WS_HS ? 1.f : 1.f - hann(idx - WS_HS)) : hann((int)idx);
+			float w = first ? (j < WS_HS ? 1.f : 1.f - hann(j - WS_HS)) : hann(j);
 			accL_[j] += valL * w;
 			accR_[j] += valR * w;
 			if (j >= WS_HS) {
@@ -466,7 +475,8 @@ private:
 					return false;
 				}
 			} else {
-				double nominal = ta_ + hop;
+				double nominal = nominalPos_ + hop;
+				nominalPos_ = src_.loop ? wrapPos(nominal) : nominal;
 				if (!src_.loop && nominal >= (double)src_.end) {
 					sourceDone_ = true;
 					tailBlocks_ = 1;
