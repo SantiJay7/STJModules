@@ -919,6 +919,23 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 		message_ = string::f("%d voices copied", copied);
 	}
 
+	void finishCopyDrag() {
+		// Rack may deliver the mouse release before or after DragEnd. Commit
+		// exactly once in either order, while the original drag mode is intact.
+		if (dragCopy_ && dragMoved_ && (dragMode_ == 1 || dragMode_ == 4)) {
+			SampleGate* m = module();
+			if (m) {
+				std::lock_guard<std::recursive_mutex> lock(m->mutex_);
+				commitCopyGhost();
+			}
+		}
+		dragGhost_.clear();
+		dragGhostSource_.clear();
+		dragStartTemplate_.clear();
+		dragSelection_.clear();
+		dragCopy_ = false;
+	}
+
 	void onButton(const ButtonEvent& e) override {
 		if (closing_)
 			return;
@@ -1051,6 +1068,7 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 						fabsf(marqueeEnd_.y - marqueeStart_.y) < 3.f)
 					clearSelection();
 			}
+			finishCopyDrag();
 			if (clickNote_ >= 0 && !dragMoved_ && !suppressClickPreview_)
 				previewNote(clickNote_, clickVoice_);
 			clickNote_ = -1;
@@ -1189,18 +1207,7 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 			marqueeActive_ = false;
 			updateMarqueeSelection();
 		}
-		if (dragCopy_ && dragMoved_ && (dragMode_ == 1 || dragMode_ == 4)) {
-			SampleGate* m = module();
-			if (m) {
-				std::lock_guard<std::recursive_mutex> lock(m->mutex_);
-				commitCopyGhost();
-			}
-		}
-		dragGhost_.clear();
-		dragGhostSource_.clear();
-		dragStartTemplate_.clear();
-		dragSelection_.clear();
-		dragCopy_ = false;
+		finishCopyDrag();
 		dragMode_ = 0;
 		dragNote_ = dragVoice_ = -1;
 		setCursorKind(hoverCursor_);
