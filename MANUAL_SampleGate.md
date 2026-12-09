@@ -222,7 +222,9 @@ velocity strip below:
   four voices. Cyan ghosts show a valid copy; red means the drop is invalid.
 - Drag its **right edge** to change its musical duration. With SNAP enabled,
   the end follows the selected grid; the gate edge in the velocity lane snaps
-  the same way. With SNAP off, both are free.
+  the same way. With SNAP off, both are free. If several notes are selected,
+  dragging any selected note's right edge shortens or lengthens **all selected
+  events by the same amount**, stopping each one at its own next onset.
 - The bottom strip shows each event's **velocity** as the bar height and its
   **gate** as the bar width. Drag a bar vertically to change velocity; drag its
   right edge to change the gate end. Duration, gate and velocity are shared by

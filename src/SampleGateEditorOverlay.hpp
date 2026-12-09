@@ -1182,9 +1182,26 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 			applyGroupPitch(delta);
 		} else if (dragMode_ == 2) {
 			float end = snapPhase(xToPhase(p.x));
-			end = clampF(end, ev.start + 0.001f, nextStart(dragNote_));
-			ev.duration = std::max(0.001f, end - ev.start);
-			ev.gateEnd = clampF(dragStartGateEnd_, ev.start + 0.001f, ev.start + ev.duration);
+			if (dragNote_ >= 0 && dragNote_ < (int)dragStartTemplate_.size() && !dragSelection_.empty()) {
+				// Resize every selected event by the primary edge's delta. Each
+				// note stops at its own next onset, so group resize cannot overlap.
+				const SampleGate::NoteEvent& primary = dragStartTemplate_[dragNote_];
+				float delta = end - (primary.start + primary.duration);
+				for (int n = 0; n < m->templateNoteCount_ && n < (int)dragStartTemplate_.size(); n++) {
+					if (!dragEventMoving(n))
+						continue;
+					const SampleGate::NoteEvent& orig = dragStartTemplate_[n];
+					SampleGate::NoteEvent& dst = m->template_[n];
+					float next = n + 1 < (int)dragStartTemplate_.size() ? dragStartTemplate_[n + 1].start : 1.f;
+					float duration = clampF(orig.duration + delta, 0.001f, std::max(0.001f, next - orig.start));
+					dst.duration = duration;
+					dst.gateEnd = clampF(orig.gateEnd, dst.start + 0.001f, dst.start + duration);
+				}
+			} else {
+				end = clampF(end, ev.start + 0.001f, nextStart(dragNote_));
+				ev.duration = std::max(0.001f, end - ev.start);
+				ev.gateEnd = clampF(dragStartGateEnd_, ev.start + 0.001f, ev.start + ev.duration);
+			}
 		} else if (dragMode_ == 3) {
 			float end = snapPhase(xToPhase(p.x));
 			ev.gateEnd = clampF(end, ev.start + 0.001f, ev.start + ev.duration);
