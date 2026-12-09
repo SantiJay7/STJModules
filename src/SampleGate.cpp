@@ -3425,6 +3425,9 @@ struct SampleGateAudioArea : widget::Widget {
 	SampleGate* module_ = NULL;
 	Vec dragPos_ = Vec(0.f, 0.f);
 	Vec hoverPos_ = Vec(0.f, 0.f);
+	bool panning_ = false;
+	float panStartX_ = 0.f;
+	float panStartScroll_ = 0.f;
 	GLFWcursor* hCursor_ = NULL;
 
 	explicit SampleGateAudioArea(SampleGate* m) : module_(m) {
@@ -3478,7 +3481,7 @@ struct SampleGateAudioArea : widget::Widget {
 		hoverPos_ = e.pos;
 		if (module_ && module_->stretchMode_ == SGStretcher::SLICE) {
 			module_->sliceHover_ = sliceAt(e.pos.x);
-			setHoverCursor(module_->sliceHover_ >= 0);
+			setHoverCursor(module_->sliceHover_ >= 0 || module_->audioZoom_ > 1.001f);
 		} else {
 			setHoverCursor(false);
 		}
@@ -3513,10 +3516,14 @@ struct SampleGateAudioArea : widget::Widget {
 		if (e.action == GLFW_PRESS) {
 			hoverPos_ = e.pos;
 			module_->sliceDrag_ = sliceAt(e.pos.x);
+			panning_ = module_->sliceDrag_ < 0 && module_->audioZoom_ > 1.001f;
+			panStartX_ = e.pos.x;
+			panStartScroll_ = module_->audioScroll_;
 			dragPos_ = e.pos;
 			e.consume(this);
 		} else if (e.action == GLFW_RELEASE) {
 			module_->sliceDrag_ = -1;
+			panning_ = false;
 			e.consume(this);
 		}
 	}
@@ -3540,10 +3547,17 @@ struct SampleGateAudioArea : widget::Widget {
 		e.consume(this);
 	}
 	void onDragMove(const DragMoveEvent& e) override {
-		if (!module_ || module_->sliceDrag_ < 0)
+		if (!module_ || (module_->sliceDrag_ < 0 && !panning_))
 			return;
 		dragPos_ = dragPos_.plus(e.mouseDelta);
 		std::lock_guard<std::recursive_mutex> lock(module_->mutex_);
+		if (panning_) {
+			// Dragging empty zoomed waveform scrolls the loop itself.
+			module_->audioScroll_ = panStartScroll_ - (dragPos_.x - panStartX_) / 232.f * viewSize();
+			clampView();
+			e.consume(this);
+			return;
+		}
 		int idx = module_->sliceDrag_;
 		if (idx >= (int)module_->sliceStarts_.size())
 			return;
@@ -3560,6 +3574,7 @@ struct SampleGateAudioArea : widget::Widget {
 	void onDragEnd(const DragEndEvent& e) override {
 		if (module_)
 			module_->sliceDrag_ = -1;
+		panning_ = false;
 		e.consume(this);
 	}
 };

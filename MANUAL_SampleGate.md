@@ -101,7 +101,8 @@ Harmony voicing still come from the normal analyzer during playback.
 - **Recalculate slices** explicitly replaces the markers, including manual
   edits. The menu warns `discards edits` when manual changes exist.
 - In the audio window, **mouse wheel** zooms around the cursor and
-  **Shift+wheel** scrolls. Slice numbers appear when there is enough zoom.
+  **Shift+wheel** scrolls. With the waveform zoomed, **dragging empty space**
+  also scrolls the loop. Slice numbers appear when there is enough zoom.
 - **Drag** a marker to move it; **double-click** empty waveform space to add a
   marker, or double-click a marker to delete it. Marker positions are normalized
   to the whole sample, so zoom and START/END changes do not move them.
