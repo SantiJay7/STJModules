@@ -261,6 +261,12 @@ struct SampleGate : Module {
 	NoteEvent template_[SG_MAX_TEMPLATE_NOTES];
 	int templateNoteCount_ = 0;
 	int templateBars_ = 1;
+	// Captured templates follow the audio region by default. Choosing a bar
+	// count in the editor makes the template an independent transport instead.
+	bool templateIndependent_ = false;
+	// Fallback seconds per bar when no clock is available. Captured from the
+	// audio region so changing bar count preserves the notes' absolute beats.
+	float templateBarSeconds_ = 2.f;
 	bool templateValid_ = false;
 	bool templateSnapSemitones_ = true;
 	// Temporal snap for note starts, in beats. 0 = free, 4 = 1 bar,
@@ -272,6 +278,9 @@ struct SampleGate : Module {
 	struct TemplateSnapshot {
 		int count = 0;
 		bool valid = false;
+		int bars = 1;
+		bool independent = false;
+		float barSeconds = 2.f;
 		std::vector<NoteEvent> notes;
 	};
 	std::vector<TemplateSnapshot> undoStack_;
@@ -576,6 +585,8 @@ struct SampleGate : Module {
 		templateValid_ = false;
 		templateNoteCount_ = 0;
 		templateBars_ = 1;
+		templateIndependent_ = false;
+		templateBarSeconds_ = 2.f;
 		templatePhase_ = 0.0;
 		templatePrevGate_ = false;
 		templateVoiceCount_ = 1;
@@ -604,6 +615,74 @@ struct SampleGate : Module {
 			secondsPerBar = 2.0; // 120 BPM => 0.5 s per beat, 2 s per bar
 		int bars = (int)std::max(1.0, std::round(seconds / secondsPerBar));
 		return std::min(SG_MAX_TEMPLATE_BARS, bars);
+	}
+
+	double currentTemplateBarSeconds() {
+		// An independent template still follows the DAW clock when available,
+		// including Rack's held tempo when the clock stops. Without a clock,
+		// the captured region supplies a stable musical reference.
+		if (clockMode_ == 0 && inputs[CLOCK_INPUT].isConnected() && clockBpm_ > 0.f)
+			return (60.0 / (double)clockBpm_) * 4.0;
+		return (double)clampF(templateBarSeconds_, 0.05f, 60.f);
+	}
+
+	double templateLengthSeconds() {
+		if (templateIndependent_)
+			return currentTemplateBarSeconds() * (double)std::max(1, templateBars_);
+		return regionSeconds();
+	}
+
+	void resetTemplateNoteStates() {
+		templatePrevNote_ = -1;
+		prevTemplatePhase_ = templateIndependent_ ? templatePhase_ : loopPhase(pos_);
+		for (int i = 0; i < SG_MAX_TEMPLATE_NOTES; i++)
+			templateNoteState_[i] = 0;
+	}
+
+	// Change the number of bars without changing any note's position in beats.
+	// Growing adds empty bars at the end; shrinking drops events beyond the new
+	// end and clips a final crossing event. The whole operation is one undo step.
+	void setTemplateBars(int newBars, bool independent) {
+		std::lock_guard<std::recursive_mutex> lock(mutex_);
+		newBars = clamp(newBars, 1, SG_MAX_TEMPLATE_BARS);
+		if (newBars == templateBars_ && independent == templateIndependent_)
+			return;
+		pushUndoSnapshot();
+		int oldBars = std::max(1, templateBars_);
+		float ratio = (float)oldBars / (float)newBars;
+		int out = 0;
+		for (int i = 0; i < templateNoteCount_; i++) {
+			NoteEvent ev = template_[i];
+			ev.start *= ratio;
+			ev.duration *= ratio;
+			ev.gateEnd *= ratio;
+			if (ev.start >= 1.f - 1e-6f)
+				continue;
+			ev.duration = std::min(ev.duration, 1.f - ev.start);
+			if (ev.duration < 0.0005f)
+				continue;
+			ev.gateEnd = clampF(ev.gateEnd, ev.start + 0.0005f, ev.start + ev.duration);
+			template_[out++] = ev;
+		}
+		templateNoteCount_ = out;
+		templateValid_ = out > 0;
+		templateBars_ = newBars;
+		templateIndependent_ = independent;
+		if (independent) {
+			templatePhase_ = std::fmod(std::max(0.0, templatePhase_) * (double)ratio, 1.0);
+			if (templatePhase_ < 0.0)
+				templatePhase_ += 1.0;
+		} else {
+			double seconds = regionSeconds();
+			if (seconds > 0.0)
+				templateBarSeconds_ = clampF((float)(seconds / newBars), 0.05f, 60.f);
+			templatePhase_ = loopPhase(pos_);
+		}
+		resetTemplateNoteStates();
+	}
+
+	void linkTemplateToAudio() {
+		setTemplateBars(computeTemplateBars(), false);
 	}
 
 	// Start a fresh recording cycle when playback crosses START.
@@ -716,6 +795,10 @@ struct SampleGate : Module {
 				template_[i].gateEnd = nextStart;
 		}
 		templateValid_ = templateNoteCount_ > 0;
+		templateIndependent_ = false;
+		double capturedSeconds = regionSeconds();
+		if (capturedSeconds > 0.0)
+			templateBarSeconds_ = clampF((float)(capturedSeconds / std::max(1, templateBars_)), 0.05f, 60.f);
 		templatePhase_ = 0.0;
 		templatePrevGate_ = false;
 	}
@@ -925,6 +1008,10 @@ struct SampleGate : Module {
 		syncRate_ = clockSyncRatio();
 		setParam(PLAY_PARAM, 1.f);
 		stretchNeedsReset_ = true;
+		if (templateFrozen_ && templateIndependent_)
+			templatePhase_ = 0.0;
+		templatePrevGate_ = false;
+		resetTemplateNoteStates();
 		if (!paramOn(FREEZE_PARAM) || freezeArmed_)
 			beginTemplateCycle();
 	}
@@ -942,6 +1029,10 @@ struct SampleGate : Module {
 		syncRate_ = clockSyncRatio();
 		setParam(PLAY_PARAM, 1.f);
 		stretchNeedsReset_ = true;
+		if (templateFrozen_ && templateIndependent_)
+			templatePhase_ = 0.0;
+		templatePrevGate_ = false;
+		resetTemplateNoteStates();
 		if (!paramOn(FREEZE_PARAM) || freezeArmed_)
 			beginTemplateCycle();
 	}
@@ -989,10 +1080,7 @@ struct SampleGate : Module {
 			pos_ = (double)s;
 		if (rangeChanged)
 			stretchNeedsReset_ = true;
-		templatePrevNote_ = -1;
-		prevTemplatePhase_ = loopPhase(pos_);
-		for (int i = 0; i < SG_MAX_TEMPLATE_NOTES; i++)
-			templateNoteState_[i] = 0;
+		resetTemplateNoteStates();
 	}
 	void clearAuditionLoop() {
 		std::lock_guard<std::recursive_mutex> lock(mutex_);
@@ -1002,16 +1090,16 @@ struct SampleGate : Module {
 		stretchNeedsReset_ = true;
 		if (!playing_)
 			pos_ = (double)startFrame();
-		templatePrevNote_ = -1;
-		prevTemplatePhase_ = loopPhase(pos_);
-		for (int i = 0; i < SG_MAX_TEMPLATE_NOTES; i++)
-			templateNoteState_[i] = 0;
+		resetTemplateNoteStates();
 	}
 
 	TemplateSnapshot makeTemplateSnapshot() const {
 		TemplateSnapshot s;
 		s.count = templateNoteCount_;
 		s.valid = templateValid_;
+		s.bars = templateBars_;
+		s.independent = templateIndependent_;
+		s.barSeconds = templateBarSeconds_;
 		if (templateNoteCount_ > 0)
 			s.notes.assign(template_, template_ + templateNoteCount_);
 		return s;
@@ -1026,8 +1114,12 @@ struct SampleGate : Module {
 			template_[i] = NoteEvent();
 		templateNoteCount_ = count;
 		templateValid_ = s.valid && count > 0;
+		templateBars_ = clamp(s.bars, 1, SG_MAX_TEMPLATE_BARS);
+		templateIndependent_ = s.independent;
+		templateBarSeconds_ = clampF(s.barSeconds, 0.05f, 60.f);
+		templatePhase_ = 0.0;
 		templatePrevNote_ = -1;
-		prevTemplatePhase_ = loopPhase(pos_);
+		prevTemplatePhase_ = 0.0;
 		for (int i = 0; i < SG_MAX_TEMPLATE_NOTES; i++)
 			templateNoteState_[i] = 0;
 	}
@@ -1070,8 +1162,6 @@ struct SampleGate : Module {
 		TemplateSnapshot s = redoStack_.back();
 		redoStack_.pop_back();
 		restoreTemplateSnapshot(s);
-		INFO("SampleGate: redo restored %d notes (stack %d, redo %d)",
-			templateNoteCount_, (int)undoStack_.size(), (int)redoStack_.size());
 		return true;
 	}
 
@@ -1102,7 +1192,7 @@ struct SampleGate : Module {
 			previewChordVoices_ = w;
 		}
 		float gateSeconds = 0.12f;
-		double region = regionSeconds();
+		double region = templateLengthSeconds();
 		if (region > 0.0)
 			gateSeconds = (float)((ev.gateEnd - ev.start) * region);
 		previewRemaining_ = clampF(gateSeconds, 0.06f, 1.5f);
@@ -2199,9 +2289,20 @@ struct SampleGate : Module {
 		// Template playback: freeze replaces the live converter with the
 		// recorded note events, synced to the loop speed.
 		if (templateValid_ && templateNoteCount_ > 0 && (playing_ || audition)) {
-			// Phase follows the sample position directly, so the template
-			// cycle and the audio loop start and end at exactly the same point.
-			templatePhase_ = loopPhase(pos_);
+			if (templateIndependent_) {
+				// A manually resized template has its own musical duration. It
+				// deliberately does not restart when the audio region wraps.
+				double length = currentTemplateBarSeconds() * (double)std::max(1, templateBars_);
+				if (length > 0.0) {
+					templatePhase_ += dt / length;
+					if (templatePhase_ >= 1.0)
+						templatePhase_ = std::fmod(templatePhase_, 1.0);
+				}
+			} else {
+				// Captured templates follow the sample position directly, so
+				// CV and audio start and end at exactly the same point.
+				templatePhase_ = loopPhase(pos_);
+			}
 			// On each loop wrap, re-arm the per-note PROB evaluation.
 			if (templatePhase_ < prevTemplatePhase_) {
 				for (int i = 0; i < SG_MAX_TEMPLATE_NOTES; i++)
@@ -2352,6 +2453,8 @@ struct SampleGate : Module {
 		if (templateValid_ && templateNoteCount_ > 0) {
 			json_t* obj = json_object();
 			json_object_set_new(obj, "bars", json_integer(templateBars_));
+			json_object_set_new(obj, "independent", json_boolean(templateIndependent_));
+			json_object_set_new(obj, "barSeconds", json_real(templateBarSeconds_));
 			json_t* arr = json_array();
 			for (int i = 0; i < templateNoteCount_; i++) {
 				json_t* noteJ = json_object();
@@ -2443,11 +2546,20 @@ struct SampleGate : Module {
 		json_t* snapBeatsJ = json_object_get(rootJ, "templateSnapBeats");
 		if (snapBeatsJ)
 			templateSnapBeats_ = clampF((float)json_real_value(snapBeatsJ), 0.f, 4.f);
+		// Older patches have no independent transport fields.
+		templateIndependent_ = false;
+		templateBarSeconds_ = 2.f;
 		json_t* templateJ = json_object_get(rootJ, "template");
 		if (templateJ && json_is_object(templateJ)) {
 			json_t* barsJ = json_object_get(templateJ, "bars");
 			if (barsJ)
 				templateBars_ = clamp((int)json_integer_value(barsJ), 1, SG_MAX_TEMPLATE_BARS);
+			json_t* independentJ = json_object_get(templateJ, "independent");
+			if (independentJ)
+				templateIndependent_ = json_boolean_value(independentJ);
+			json_t* barSecondsJ = json_object_get(templateJ, "barSeconds");
+			if (barSecondsJ)
+				templateBarSeconds_ = clampF((float)json_number_value(barSecondsJ), 0.05f, 60.f);
 			json_t* notesJ = json_object_get(templateJ, "notes");
 			int n = notesJ ? (int)json_array_size(notesJ) : 0;
 			if (n > SG_MAX_TEMPLATE_NOTES) n = SG_MAX_TEMPLATE_NOTES;

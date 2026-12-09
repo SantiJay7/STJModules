@@ -150,9 +150,16 @@ read-only overview of the template. Press **EDIT** in its top-right corner to
 open the full piano-roll editor; **CLOSE** or **Esc** returns to the module.
 The sample keeps playing, so you can compare the captured CV against the audio.
 
-- **Template length** follows the START/END region, capped at **8 bars**.
-- **Playback** follows the sample position, so the template and the audio loop
-  start and end at exactly the same point.
+- **Template length** initially follows the START/END region, capped at **8
+  bars**. The editor's **BARS** menu can instead choose an independent length
+  from 1 to 8 bars. Notes keep their positions in beats: growing adds empty
+  bars at the end, while shrinking clips or removes events beyond the new end.
+  An independent template follows the connected clock's tempo, or the captured
+  bar duration without a clock, and deliberately does not restart with the
+  audio loop. Choose **Audio loop (synced)** in the same menu to link it back.
+  Changing the length is undoable and is saved with the template.
+- **Playback**, when linked to the audio loop, follows the sample position, so
+  the template and the audio loop start and end at exactly the same point.
 - **Turning FREEZE off** clears the template and returns to live conversion,
   so a new capture never overlaps with the previous one.
 - **PROB** also applies to template playback: each event is accepted or skipped
@@ -163,13 +170,21 @@ The sample keeps playing, so you can compare the captured CV against the audio.
 The piano-roll editor draws the captured events as note bars, with a gate and
 velocity strip below:
 
-- Drag a note **vertically** to change its pitch (snap to semitones, Ctrl for
+- Drag a note **vertically** to change its pitch (snap to semitones, Alt for
   free pitch). In a Harmony chord this edits only the selected voice.
 - Drag a note **horizontally** to move its start, using the temporal snap
   selected with **SNAP** in the editor header (also available in the module
   context menu). **Off** is the default; choose 1/32, 1/16, 1/8, 1/4, 1/2 or
   1 bar to quantize starts. All voices in the chord move together.
-- Drag its **right edge** to change its musical duration (free, no snap).
+- Dragging any note in a selection moves the whole group: selected voices move
+  vertically together, and their events move horizontally together. Hold
+  **Ctrl while starting the drag** to copy instead. A horizontal copy is
+  inserted only if its destination does not overlap existing events; a
+  vertical copy in **Harmony** adds the copied voices to the same chord, up to
+  four voices. Cyan ghosts show a valid copy; red means the drop is invalid.
+- Drag its **right edge** to change its musical duration. With SNAP enabled,
+  the end follows the selected grid; the gate edge in the velocity lane snaps
+  the same way. With SNAP off, both are free.
 - The bottom strip shows each event's **velocity** as the bar height and its
   **gate** as the bar width. Drag a bar vertically to change velocity; drag its
   right edge to change the gate end. Duration, gate and velocity are shared by

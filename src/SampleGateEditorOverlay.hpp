@@ -21,7 +21,7 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 	bool closing_ = false;
 	bool claimedSelection_ = false;
 
-	Rect panel_, ruler_, roll_, gate_, close_, loopButton_, snapButton_, undoButton_, redoButton_;
+	Rect panel_, ruler_, roll_, gate_, close_, loopButton_, snapButton_, barsButton_, undoButton_, redoButton_;
 	int zoomBars_ = 1;
 	int scrollBar_ = 0;
 	float pitchCenter_ = 0.f;
@@ -41,6 +41,15 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 	float dragGrabPhase_ = 0.f;
 	bool dragUndoPushed_ = false;
 	bool dragMoved_ = false;
+	// Original state for multi-note drags. Ctrl+drag builds ghost copies and
+	// leaves the template untouched until a valid drop; normal drags edit the
+	// selected voices/events together from this same stable snapshot.
+	std::vector<SampleGate::NoteEvent> dragStartTemplate_;
+	std::vector<std::pair<int, int> > dragSelection_;
+	std::vector<SampleGate::NoteEvent> dragGhost_;
+	std::vector<int> dragGhostSource_;
+	bool dragCopy_ = false;
+	bool dragGhostValid_ = true;
 	// A plain click (press and release without dragging) auditions the note.
 	// Pressing and dragging only edits, so moving or resizing a note is silent.
 	int clickNote_ = -1;
@@ -331,6 +340,7 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 		gate_ = Rect(Vec(rx, roll_.pos.y + roll_.size.y + 7.f), Vec(rw, 88.f));
 		loopButton_ = Rect(Vec(panel_.pos.x + 10.f, ry + 1.f), Vec(52.f, rulerH - 2.f));
 		snapButton_ = Rect(Vec(ruler_.pos.x + ruler_.size.x - 78.f, ry + 1.f), Vec(78.f, rulerH - 2.f));
+		barsButton_ = Rect(Vec(snapButton_.pos.x - 72.f, ry + 1.f), Vec(66.f, rulerH - 2.f));
 	}
 
 	void step() override {
@@ -445,6 +455,52 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 					self->message_ = "Snap " + (v <= 0.f ? std::string("off") : snapText(v));
 					// Rack's menu can take the selected widget. Give keyboard
 					// selection back to the modal editor for Ctrl+Z and friends.
+					if (APP && APP->event)
+						APP->event->setSelectedWidget(self);
+				}));
+		}
+	}
+
+	void openBarsMenu() {
+		ui::Menu* menu = createMenu();
+		WeakPtr<SampleGateEditorOverlay> weakThis = this;
+		menu->addChild(createCheckMenuItem("Audio loop (synced)", "",
+			[weakThis]() {
+				SampleGateEditorOverlay* self = weakThis.get();
+				SampleGate* m = self ? self->module() : NULL;
+				return m && !m->templateIndependent_;
+			},
+			[weakThis]() {
+				SampleGateEditorOverlay* self = weakThis.get();
+				SampleGate* m = self ? self->module() : NULL;
+				if (!m)
+					return;
+				m->linkTemplateToAudio();
+				self->zoomBars_ = m->templateBars_;
+				self->scrollBar_ = 0;
+				self->clampScroll();
+				self->message_ = "Template linked to the audio loop";
+				if (APP && APP->event)
+					APP->event->setSelectedWidget(self);
+			}));
+		menu->addChild(new ui::MenuSeparator);
+		for (int b = 1; b <= SampleGate::SG_MAX_TEMPLATE_BARS; b++) {
+			menu->addChild(createCheckMenuItem(string::f("%d bar%s", b, b == 1 ? "" : "s"), "",
+				[weakThis, b]() {
+					SampleGateEditorOverlay* self = weakThis.get();
+					SampleGate* m = self ? self->module() : NULL;
+					return m && m->templateIndependent_ && m->templateBars_ == b;
+				},
+				[weakThis, b]() {
+					SampleGateEditorOverlay* self = weakThis.get();
+					SampleGate* m = self ? self->module() : NULL;
+					if (!m)
+						return;
+					m->setTemplateBars(b, true);
+					self->zoomBars_ = m->templateBars_;
+					self->scrollBar_ = 0;
+					self->clampScroll();
+					self->message_ = string::f("Independent template: %d bar%s", b, b == 1 ? "" : "s");
 					if (APP && APP->event)
 						APP->event->setSelectedWidget(self);
 				}));
@@ -617,10 +673,15 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 	void beginDrag(Vec p) {
 		dragPos_ = dragStartPos_ = p;
 		dragUndoPushed_ = false;
+		dragGhost_.clear();
+		dragGhostValid_ = true;
+		dragCopy_ = (APP->window->getMods() & RACK_MOD_CTRL) && hoverNote_ >= 0;
 		SampleGate* m = module();
 		if (!m)
 			return;
 		std::lock_guard<std::recursive_mutex> lock(m->mutex_);
+		dragStartTemplate_.assign(m->template_, m->template_ + m->templateNoteCount_);
+		dragSelection_ = selection_;
 		if (hoverNote_ >= 0) {
 			dragNote_ = hoverNote_;
 			dragVoice_ = hoverVoice_;
@@ -642,6 +703,220 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 			dragStartGateEnd_ = ev.gateEnd;
 			dragGrabPhase_ = xToPhase(p.x) - ev.start;
 		}
+	}
+
+	bool dragEventMoving(int note) const {
+		for (size_t i = 0; i < dragSelection_.size(); i++) {
+			if (dragSelection_[i].first == note)
+				return true;
+		}
+		return false;
+	}
+
+	// Shared horizontal delta for the whole dragged group. Normal moves are
+	// clamped against unselected events, preserving order without overlaps.
+	// Copy ghosts are only bounded by the template edges; their destination is
+	// validated on drop so the source notes never interfere with the gesture.
+	float groupTimeDelta(float desiredPrimaryStart) {
+		if (dragNote_ < 0 || dragNote_ >= (int)dragStartTemplate_.size())
+			return 0.f;
+		float primaryStart = dragStartTemplate_[dragNote_].start;
+		float delta = desiredPrimaryStart - primaryStart;
+		float lo = -1e9f, hi = 1e9f;
+		for (int i = 0; i < (int)dragStartTemplate_.size(); i++) {
+			if (!dragEventMoving(i))
+				continue;
+			const SampleGate::NoteEvent& a = dragStartTemplate_[i];
+			lo = std::max(lo, -a.start);
+			hi = std::min(hi, 1.f - a.start - a.duration);
+			if (dragCopy_)
+				continue;
+			for (int j = 0; j < (int)dragStartTemplate_.size(); j++) {
+				if (dragEventMoving(j))
+					continue;
+				const SampleGate::NoteEvent& b = dragStartTemplate_[j];
+				float aEnd = a.start + a.duration;
+				float bEnd = b.start + b.duration;
+				if (aEnd <= b.start + 1e-6f)
+					hi = std::min(hi, b.start - aEnd);
+				else if (a.start >= bEnd - 1e-6f)
+					lo = std::max(lo, bEnd - a.start);
+			}
+		}
+		if (lo > hi)
+			return 0.f;
+		return clampF(delta, lo, hi);
+	}
+
+	void applyGroupPitch(float delta) {
+		SampleGate* m = module();
+		if (!m)
+			return;
+		bool snap = m->templateSnapSemitones_ && !(APP->window->getMods() & GLFW_MOD_ALT);
+		for (size_t s = 0; s < dragSelection_.size(); s++) {
+			int n = dragSelection_[s].first;
+			int v = dragSelection_[s].second;
+			if (n < 0 || n >= m->templateNoteCount_ || n >= (int)dragStartTemplate_.size())
+				continue;
+			const SampleGate::NoteEvent& orig = dragStartTemplate_[n];
+			if (v < 0 || v >= orig.voices)
+				continue;
+			float pitch = orig.pitch[v] + delta;
+			if (snap)
+				pitch = std::round(pitch * 12.f) / 12.f;
+			m->template_[n].pitch[v] = clampF(pitch, -4.f, 4.f);
+		}
+	}
+
+	void applyGroupTime(float delta) {
+		SampleGate* m = module();
+		if (!m)
+			return;
+		for (int n = 0; n < m->templateNoteCount_ && n < (int)dragStartTemplate_.size(); n++) {
+			if (!dragEventMoving(n))
+				continue;
+			const SampleGate::NoteEvent& orig = dragStartTemplate_[n];
+			SampleGate::NoteEvent& ev = m->template_[n];
+			ev.start = orig.start + delta;
+			ev.duration = orig.duration;
+			ev.gateEnd = clampF(orig.gateEnd + delta, ev.start + 0.001f, ev.start + ev.duration);
+		}
+	}
+
+	bool validateCopyGhost() {
+		SampleGate* m = module();
+		if (!m || dragGhost_.empty())
+			return false;
+		// A vertical copy adds voices to its source chord. It does not create
+		// overlapping events, and is therefore specific to Harmony mode.
+		if (dragMode_ == 1) {
+			if (mode() != 1)
+				return false;
+			for (size_t i = 0; i < dragGhost_.size(); i++) {
+				int n = dragGhostSource_[i];
+				if (n < 0 || n >= m->templateNoteCount_)
+					return false;
+				if (m->template_[n].voices + dragGhost_[i].voices > SampleGate::SG_MAX_CHORD_VOICES)
+					return false;
+			}
+			return true;
+		}
+		if (m->templateNoteCount_ + (int)dragGhost_.size() > SampleGate::SG_MAX_TEMPLATE_NOTES)
+			return false;
+		for (size_t i = 0; i < dragGhost_.size(); i++) {
+			const SampleGate::NoteEvent& a = dragGhost_[i];
+			float a0 = a.start, a1 = a.start + a.duration;
+			if (a0 < -1e-5f || a1 > 1.0001f || a.duration <= 0.f)
+				return false;
+			for (int j = 0; j < m->templateNoteCount_; j++) {
+				const SampleGate::NoteEvent& b = m->template_[j];
+				if (a0 < b.start + b.duration - 1e-5f && a1 > b.start + 1e-5f)
+					return false;
+			}
+			for (size_t j = 0; j < i; j++) {
+				const SampleGate::NoteEvent& b = dragGhost_[j];
+				if (a0 < b.start + b.duration - 1e-5f && a1 > b.start + 1e-5f)
+					return false;
+			}
+		}
+		return true;
+	}
+
+	void updateCopyGhost(float timeDelta, float pitchDelta) {
+		dragGhost_.clear();
+		dragGhostSource_.clear();
+		SampleGate* m = module();
+		if (!m)
+			return;
+		bool snap = m->templateSnapSemitones_ && !(APP->window->getMods() & GLFW_MOD_ALT);
+		for (int n = 0; n < (int)dragStartTemplate_.size(); n++) {
+			const SampleGate::NoteEvent& orig = dragStartTemplate_[n];
+			SampleGate::NoteEvent ev = orig;
+			ev.voices = 0;
+			for (size_t s = 0; s < dragSelection_.size(); s++) {
+				if (dragSelection_[s].first != n)
+					continue;
+				int v = dragSelection_[s].second;
+				if (v < 0 || v >= orig.voices || ev.voices >= SampleGate::SG_MAX_CHORD_VOICES)
+					continue;
+				float pitch = orig.pitch[v] + (dragMode_ == 1 ? pitchDelta : 0.f);
+				if (dragMode_ == 1 && snap)
+					pitch = std::round(pitch * 12.f) / 12.f;
+				ev.pitch[ev.voices++] = clampF(pitch, -4.f, 4.f);
+			}
+			if (ev.voices <= 0)
+				continue;
+			if (dragMode_ == 4) {
+				ev.start = orig.start + timeDelta;
+				ev.gateEnd = orig.gateEnd + timeDelta;
+			}
+			dragGhostSource_.push_back(n);
+			dragGhost_.push_back(ev);
+		}
+		dragGhostValid_ = validateCopyGhost();
+	}
+
+	void commitCopyGhost() {
+		SampleGate* m = module();
+		if (!m || dragGhost_.empty())
+			return;
+		if (!dragGhostValid_) {
+			message_ = dragMode_ == 1 ? "Copy vertically in Harmony, within 4 voices" : "Copy overlaps an existing event";
+			return;
+		}
+		m->pushUndoSnapshot();
+		std::vector<std::pair<int, int> > newSelection;
+		std::vector<int> newEventIndices;
+		int copied = 0;
+		if (dragMode_ == 1) {
+			for (size_t i = 0; i < dragGhost_.size(); i++) {
+				int n = dragGhostSource_[i];
+				SampleGate::NoteEvent& target = m->template_[n];
+				int base = target.voices;
+				for (int v = 0; v < dragGhost_[i].voices; v++) {
+					target.pitch[base + v] = dragGhost_[i].pitch[v];
+					newSelection.push_back(std::make_pair(n, base + v));
+					copied++;
+				}
+				target.voices += dragGhost_[i].voices;
+			}
+		} else {
+			std::vector<SampleGate::NoteEvent> old(m->template_, m->template_ + m->templateNoteCount_);
+			std::vector<SampleGate::NoteEvent> added = dragGhost_;
+			std::sort(added.begin(), added.end(), [](const SampleGate::NoteEvent& a, const SampleGate::NoteEvent& b) {
+				return a.start < b.start;
+			});
+			int out = 0, oi = 0, ai = 0;
+			while (oi < (int)old.size() || ai < (int)added.size()) {
+				if (ai < (int)added.size() && (oi >= (int)old.size() || added[ai].start < old[oi].start)) {
+					newEventIndices.push_back(out);
+					m->template_[out++] = added[ai++];
+				} else {
+					m->template_[out++] = old[oi++];
+				}
+			}
+			m->templateNoteCount_ = out;
+			for (int i = 0; i < m->templateNoteCount_; i++) {
+				SampleGate::NoteEvent& ev = m->template_[i];
+				float next = (i + 1 < m->templateNoteCount_) ? m->template_[i + 1].start : 1.f;
+				ev.duration = std::min(ev.duration, next - ev.start);
+				ev.duration = std::max(0.0005f, ev.duration);
+				ev.gateEnd = std::min(ev.gateEnd, ev.start + ev.duration);
+				if (ev.gateEnd <= ev.start)
+					ev.gateEnd = ev.start + ev.duration;
+			}
+			for (size_t i = 0; i < newEventIndices.size(); i++) {
+				int n = newEventIndices[i];
+				for (int v = 0; v < m->template_[n].voices; v++)
+					newSelection.push_back(std::make_pair(n, v));
+				copied += m->template_[n].voices;
+			}
+		}
+		m->templateValid_ = m->templateNoteCount_ > 0;
+		clearSelection();
+		for (size_t i = 0; i < newSelection.size(); i++)
+			addSelection(newSelection[i].first, newSelection[i].second);
+		message_ = string::f("%d voices copied", copied);
 	}
 
 	void onButton(const ButtonEvent& e) override {
@@ -676,6 +951,11 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 			}
 			if (snapButton_.contains(e.pos)) {
 				openSnapMenu();
+				e.consume(this);
+				return;
+			}
+			if (barsButton_.contains(e.pos)) {
+				openBarsMenu();
 				e.consume(this);
 				return;
 			}
@@ -859,6 +1139,20 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 		}
 		dragMoved_ = true;
 		std::lock_guard<std::recursive_mutex> lock(m->mutex_);
+		if (dragCopy_ && (dragMode_ == 1 || dragMode_ == 4)) {
+			float timeDelta = 0.f;
+			float pitchDelta = 0.f;
+			if (dragMode_ == 4) {
+				float desired = snapPhase(xToPhase(p.x) - dragGrabPhase_);
+				timeDelta = groupTimeDelta(desired);
+			} else {
+				pitchDelta = (dragStartPos_.y - p.y) / roll_.size.y * pitchSpan_;
+			}
+			updateCopyGhost(timeDelta, pitchDelta);
+			setCursorKind(dragMode_ == 1 ? 2 : 1);
+			e.consume(this);
+			return;
+		}
 		SampleGate::NoteEvent& ev = m->template_[dragNote_];
 		// Snapshot before the first movement actually changes the template.
 		if (!dragUndoPushed_) {
@@ -866,33 +1160,19 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 			dragUndoPushed_ = true;
 		}
 		if (dragMode_ == 1) {
-			if (dragVoice_ >= 0 && dragVoice_ < ev.voices) {
-				float pitch = dragStartValue_ + (dragStartPos_.y - p.y) / roll_.size.y * pitchSpan_;
-				if (m->templateSnapSemitones_ && !(APP->window->getMods() & RACK_MOD_CTRL))
-					pitch = std::round(pitch * 12.f) / 12.f;
-				ev.pitch[dragVoice_] = clampF(pitch, -4.f, 4.f);
-			}
+			float delta = (dragStartPos_.y - p.y) / roll_.size.y * pitchSpan_;
+			applyGroupPitch(delta);
 		} else if (dragMode_ == 2) {
-			float end = clampF(xToPhase(p.x), ev.start + 0.001f, nextStart(dragNote_));
+			float end = snapPhase(xToPhase(p.x));
+			end = clampF(end, ev.start + 0.001f, nextStart(dragNote_));
 			ev.duration = std::max(0.001f, end - ev.start);
 			ev.gateEnd = clampF(dragStartGateEnd_, ev.start + 0.001f, ev.start + ev.duration);
 		} else if (dragMode_ == 3) {
-			ev.gateEnd = clampF(xToPhase(p.x), ev.start + 0.001f, ev.start + ev.duration);
+			float end = snapPhase(xToPhase(p.x));
+			ev.gateEnd = clampF(end, ev.start + 0.001f, ev.start + ev.duration);
 		} else if (dragMode_ == 4) {
-			float lo = 0.f;
-			if (dragNote_ > 0) {
-				const SampleGate::NoteEvent& prev = m->template_[dragNote_ - 1];
-				lo = prev.start + prev.duration;
-			}
-			float hi = nextStart(dragNote_) - dragStartDuration_;
-			if (hi >= lo) {
-				float desired = snapPhase(xToPhase(p.x) - dragGrabPhase_);
-				float start = clampF(desired, lo, hi);
-				float delta = start - dragStartEventStart_;
-				ev.start = start;
-				ev.duration = dragStartDuration_;
-				ev.gateEnd = clampF(dragStartGateEnd_ + delta, start + 0.001f, start + ev.duration);
-			}
+			float desired = snapPhase(xToPhase(p.x) - dragGrabPhase_);
+			applyGroupTime(groupTimeDelta(desired));
 		} else if (dragMode_ == 5) {
 			ev.velocity = clampF(dragStartValue_ + (dragStartPos_.y - p.y) / (gate_.size.y - 25.f), 0.f, 1.f);
 		}
@@ -909,6 +1189,18 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 			marqueeActive_ = false;
 			updateMarqueeSelection();
 		}
+		if (dragCopy_ && dragMoved_ && (dragMode_ == 1 || dragMode_ == 4)) {
+			SampleGate* m = module();
+			if (m) {
+				std::lock_guard<std::recursive_mutex> lock(m->mutex_);
+				commitCopyGhost();
+			}
+		}
+		dragGhost_.clear();
+		dragGhostSource_.clear();
+		dragStartTemplate_.clear();
+		dragSelection_.clear();
+		dragCopy_ = false;
 		dragMode_ = 0;
 		dragNote_ = dragVoice_ = -1;
 		setCursorKind(hoverCursor_);
@@ -1184,7 +1476,7 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 		SampleGate::NoteEvent ev;
 		ev.start = start;
 		ev.duration = duration;
-		double loopSec = m->regionSeconds();
+		double loopSec = m->templateLengthSeconds();
 		if (m->gateDuration_ > 0.f && loopSec > 0.0)
 			ev.gateEnd = start + std::min(duration, (float)(m->gateDuration_ / loopSec));
 		else
@@ -1360,7 +1652,7 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 		nvgStroke(vg);
 		drawText(vg, panel_.pos.x + 14.f, panel_.pos.y + 20.f, "CV Template · Piano Roll", gold, 11.f);
 		drawText(vg, panel_.pos.x + 14.f, panel_.pos.y + 34.f,
-			"Shift+drag: select · Ctrl+C/V/X · Ctrl+Z/Y: undo/redo · double-click: add/delete · click: audition · Ctrl+wheel: zoom", dim, 7.f);
+			"Shift+drag: select · Ctrl+drag: copy · Ctrl+C/V/X · Ctrl+Z/Y: undo/redo · double-click: add/delete · click: audition", dim, 7.f);
 
 		bool undoReady = canUndoEdit();
 		bool redoReady = canRedoEdit();
@@ -1439,6 +1731,16 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 		nvgStroke(vg);
 		drawText(vg, snapButton_.pos.x + snapButton_.size.x * 0.5f, snapButton_.pos.y + snapButton_.size.y * 0.5f,
 			("SNAP " + snapText(m->templateSnapBeats_)).c_str(), snapOn ? cyan : dim, 6.5f, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
+
+		nvgBeginPath(vg);
+		nvgRoundedRect(vg, barsButton_.pos.x, barsButton_.pos.y, barsButton_.size.x, barsButton_.size.y, 2.f);
+		nvgFillColor(vg, m->templateIndependent_ ? nvgRGBA(0xe8, 0xb3, 0x4a, 0x45) : nvgRGBA(0xff, 0xff, 0xff, 0x08));
+		nvgFill(vg);
+		nvgStrokeColor(vg, m->templateIndependent_ ? nvgRGBA(0xe8, 0xb3, 0x4a, 0xc0) : nvgRGBA(0x5a, 0x5a, 0x6e, 0x60));
+		nvgStrokeWidth(vg, 1.f);
+		nvgStroke(vg);
+		drawText(vg, barsButton_.pos.x + barsButton_.size.x * 0.5f, barsButton_.pos.y + barsButton_.size.y * 0.5f,
+			string::f("%d BARS", m->templateBars_).c_str(), m->templateIndependent_ ? gold : dim, 6.5f, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
 
 		// Piano roll and keyboard.
 		nvgBeginPath(vg);
@@ -1519,6 +1821,27 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 				}
 				if (x1 - x0 > 32.f && h >= 6.f)
 					drawText(vg, x0 + 3.f, y, pitchName(ev.pitch[v]), nvgRGB(0x28, 0x20, 0x14), 7.f);
+			}
+		}
+		// Ctrl+drag copies are previews only. Cyan means the drop is valid;
+		// red means it would overlap an event or exceed the chord capacity.
+		if (dragCopy_ && dragMoved_ && !dragGhost_.empty()) {
+			NVGcolor ghost = dragGhostValid_ ? cyan : nvgRGB(0xff, 0x60, 0x60);
+			float gh = clampF(rowH * 0.72f, 4.f, 10.f);
+			for (size_t i = 0; i < dragGhost_.size(); i++) {
+				const SampleGate::NoteEvent& ev = dragGhost_[i];
+				float x0 = phaseToX(ev.start);
+				float x1 = phaseToX(ev.start + ev.duration);
+				for (int v = 0; v < ev.voices; v++) {
+					float y = pitchToY(ev.pitch[v]);
+					nvgBeginPath(vg);
+					nvgRoundedRect(vg, x0, y - gh * 0.5f, std::max(2.f, x1 - x0 - 1.f), gh, 2.f);
+					nvgFillColor(vg, nvgRGBAf(ghost.r, ghost.g, ghost.b, 0.35f));
+					nvgFill(vg);
+					nvgStrokeColor(vg, ghost);
+					nvgStrokeWidth(vg, 1.f);
+					nvgStroke(vg);
+				}
 			}
 		}
 		if (marqueeActive_) {
