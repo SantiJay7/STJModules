@@ -265,7 +265,7 @@ struct SampleGate : Module {
 	bool templateSnapSemitones_ = true;
 	// Temporal snap for note starts, in beats. 0 = free, 4 = 1 bar,
 	// 2 = 1/2, 1 = 1/4, 0.5 = 1/8, 0.25 = 1/16, 0.125 = 1/32.
-	float templateSnapBeats_ = 1.f;
+	float templateSnapBeats_ = 0.f;
 
 	// Undo/redo history for template edits. It lives in the module instead of
 	// the overlay so closing and reopening the piano roll keeps the history.
@@ -2732,7 +2732,7 @@ struct SampleGateEditor : Widget {
 	}
 
 	float snapPhase(float phase) {
-		float snap = module_ ? module_->templateSnapBeats_ : 1.f;
+		float snap = module_ ? module_->templateSnapBeats_ : 0.f;
 		if (snap <= 0.f) return phase;
 		float beats = phase * (float)bars() * 4.f;
 		beats = std::round(beats / snap) * snap;
@@ -3829,7 +3829,7 @@ struct SampleGateWidget : ModuleWidget {
 				[=]() { return m->templateSnapSemitones_; },
 				[=]() { m->templateSnapSemitones_ = !m->templateSnapSemitones_; }));
 			auto snapText = [](float v) -> std::string {
-				if (v <= 0.f) return "Free";
+				if (v <= 0.f) return "Off";
 				if (v >= 4.f) return "1 bar";
 				if (v >= 2.f) return "1/2";
 				if (v >= 1.f) return "1/4";
@@ -3840,8 +3840,8 @@ struct SampleGateWidget : ModuleWidget {
 			menu->addChild(createSubmenuItem("Snap note start", snapText(m->templateSnapBeats_), [=](ui::Menu* menu) {
 				struct SnapOpt { const char* label; float value; };
 				const SnapOpt opts[] = {
-					{"Free", 0.f}, {"1 bar", 4.f}, {"1/2", 2.f}, {"1/4", 1.f},
-					{"1/8", 0.5f}, {"1/16", 0.25f}, {"1/32", 0.125f}
+					{"Off", 0.f}, {"1/32", 0.125f}, {"1/16", 0.25f},
+					{"1/8", 0.5f}, {"1/4", 1.f}, {"1/2", 2.f}, {"1 bar", 4.f}
 				};
 				for (const auto& opt : opts) {
 					float v = opt.value;

@@ -166,7 +166,9 @@ velocity strip below:
 - Drag a note **vertically** to change its pitch (snap to semitones, Ctrl for
   free pitch). In a Harmony chord this edits only the selected voice.
 - Drag a note **horizontally** to move its start, using the temporal snap
-  selected in the context menu. All voices in the chord move together.
+  selected with **SNAP** in the editor header (also available in the module
+  context menu). **Off** is the default; choose 1/32, 1/16, 1/8, 1/4, 1/2 or
+  1 bar to quantize starts. All voices in the chord move together.
 - Drag its **right edge** to change its musical duration (free, no snap).
 - The bottom strip shows each event's **velocity** as the bar height and its
   **gate** as the bar width. Drag a bar vertically to change velocity; drag its
@@ -202,8 +204,9 @@ velocity strip below:
   pitch, and Shift+mouse wheel scrolls bars.
 
 The context menu offers **Record one cycle**, **Clear template**, **Snap pitch
-to semitones** and **Snap note start** (Free, 1 bar, 1/2, 1/4, 1/8, 1/16,
-1/32). The frozen template and the snap settings are saved in the patch. When a
+to semitones** and **Snap note start** (Off, 1/32, 1/16, 1/8, 1/4, 1/2,
+1 bar). The editor's **SNAP** button mirrors the same setting. The frozen
+template and the snap settings are saved in the patch. When a
 patch with **FREEZE on** is reopened, its template is restored and frozen again;
 the editor's undo history is not part of the patch.
 

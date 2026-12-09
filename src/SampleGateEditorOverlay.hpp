@@ -21,7 +21,7 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 	bool closing_ = false;
 	bool claimedSelection_ = false;
 
-	Rect panel_, ruler_, roll_, gate_, close_, loopButton_, undoButton_, redoButton_;
+	Rect panel_, ruler_, roll_, gate_, close_, loopButton_, snapButton_, undoButton_, redoButton_;
 	int zoomBars_ = 1;
 	int scrollBar_ = 0;
 	float pitchCenter_ = 0.f;
@@ -330,6 +330,7 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 		roll_ = Rect(Vec(rx, ry + rulerH), Vec(rw, std::max(80.f, rh - rulerH)));
 		gate_ = Rect(Vec(rx, roll_.pos.y + roll_.size.y + 7.f), Vec(rw, 88.f));
 		loopButton_ = Rect(Vec(panel_.pos.x + 10.f, ry + 1.f), Vec(52.f, rulerH - 2.f));
+		snapButton_ = Rect(Vec(ruler_.pos.x + ruler_.size.x - 78.f, ry + 1.f), Vec(78.f, rulerH - 2.f));
 	}
 
 	void step() override {
@@ -400,13 +401,56 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 	}
 	float snapPhase(float phase) {
 		SampleGate* m = module();
-		float snap = m ? m->templateSnapBeats_ : 1.f;
+		float snap = m ? m->templateSnapBeats_ : 0.f;
 		if (snap <= 0.f)
 			return phase;
 		float beats = phase * bars() * 4.f;
 		beats = std::round(beats / snap) * snap;
 		return clampF(beats / (bars() * 4.f), 0.f, 1.f);
 	}
+	static std::string snapText(float v) {
+		if (v <= 0.f) return "OFF";
+		if (v >= 4.f) return "1 BAR";
+		if (v >= 2.f) return "1/2";
+		if (v >= 1.f) return "1/4";
+		if (v >= 0.5f) return "1/8";
+		if (v >= 0.25f) return "1/16";
+		return "1/32";
+	}
+
+	void openSnapMenu() {
+		ui::Menu* menu = createMenu();
+		WeakPtr<SampleGateEditorOverlay> weakThis = this;
+		struct SnapOpt { const char* label; float value; };
+		const SnapOpt opts[] = {
+			{"Off", 0.f}, {"1/32", 0.125f}, {"1/16", 0.25f},
+			{"1/8", 0.5f}, {"1/4", 1.f}, {"1/2", 2.f}, {"1 bar", 4.f}
+		};
+		for (const auto& opt : opts) {
+			float v = opt.value;
+			menu->addChild(createCheckMenuItem(opt.label, "",
+				[weakThis, v]() {
+					SampleGateEditorOverlay* self = weakThis.get();
+					SampleGate* m = self ? self->module() : NULL;
+					return m && fabsf(m->templateSnapBeats_ - v) < 0.001f;
+				},
+				[weakThis, v]() {
+					SampleGateEditorOverlay* self = weakThis.get();
+					if (!self)
+						return;
+					SampleGate* m = self->module();
+					if (!m)
+						return;
+					m->templateSnapBeats_ = v;
+					self->message_ = "Snap " + (v <= 0.f ? std::string("off") : snapText(v));
+					// Rack's menu can take the selected widget. Give keyboard
+					// selection back to the modal editor for Ctrl+Z and friends.
+					if (APP && APP->event)
+						APP->event->setSelectedWidget(self);
+				}));
+		}
+	}
+
 	float nextStart(int i) {
 		SampleGate* m = module();
 		return (m && i + 1 < m->templateNoteCount_) ? m->template_[i + 1].start : 1.f;
@@ -627,6 +671,11 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 			}
 			if (loopButton_.contains(e.pos)) {
 				toggleAudition();
+				e.consume(this);
+				return;
+			}
+			if (snapButton_.contains(e.pos)) {
+				openSnapMenu();
 				e.consume(this);
 				return;
 			}
@@ -1379,6 +1428,17 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 		nvgStroke(vg);
 		drawText(vg, loopButton_.pos.x + loopButton_.size.x * 0.5f, loopButton_.pos.y + loopButton_.size.y * 0.5f,
 			"LOOP", auditionOn_ ? cyan : dim, 7.f, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
+
+		bool snapOn = m->templateSnapBeats_ > 0.f;
+		nvgBeginPath(vg);
+		nvgRoundedRect(vg, snapButton_.pos.x, snapButton_.pos.y, snapButton_.size.x, snapButton_.size.y, 2.f);
+		nvgFillColor(vg, snapOn ? nvgRGBA(0x46, 0xc8, 0xd9, 0x50) : nvgRGBA(0xff, 0xff, 0xff, 0x08));
+		nvgFill(vg);
+		nvgStrokeColor(vg, nvgRGBA(0x46, 0xc8, 0xd9, snapOn ? 0xd0 : 0x40));
+		nvgStrokeWidth(vg, 1.f);
+		nvgStroke(vg);
+		drawText(vg, snapButton_.pos.x + snapButton_.size.x * 0.5f, snapButton_.pos.y + snapButton_.size.y * 0.5f,
+			("SNAP " + snapText(m->templateSnapBeats_)).c_str(), snapOn ? cyan : dim, 6.5f, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
 
 		// Piano roll and keyboard.
 		nvgBeginPath(vg);
