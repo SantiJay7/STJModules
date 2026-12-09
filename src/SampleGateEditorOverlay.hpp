@@ -372,7 +372,11 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 	void clampScroll() {
 		scrollBar_ = clamp(scrollBar_, 0, std::max(0, bars() - barsVisible()));
 		float span = std::min(pitchSpan_, 8.f);
-		pitchCenter_ = clampF(pitchCenter_, -4.f + span * 0.5f, 4.f - span * 0.5f);
+		// The visible range is made of whole note rows. Half a semitone of
+		// padding keeps the extreme C rows fully visible instead of clipping
+		// the keyboard and its notes to half a row at either end.
+		const float halfSemi = 0.5f / 12.f;
+		pitchCenter_ = clampF(pitchCenter_, -4.f - halfSemi + span * 0.5f, 4.f + halfSemi - span * 0.5f);
 	}
 
 	float xToPhase(float x) {
@@ -1406,9 +1410,11 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 			nvgFill(vg);
 			if (pc == 0)
 				drawText(vg, keyX + 3.f, y, pitchName(semi / 12.f), nvgRGB(0x10, 0x10, 0x14), 7.f);
+			// pitchToY() is the note center; the grid belongs on the lower
+			// row boundary, not through the key and the note bar.
 			nvgBeginPath(vg);
-			nvgMoveTo(vg, roll_.pos.x, y);
-			nvgLineTo(vg, roll_.pos.x + roll_.size.x, y);
+			nvgMoveTo(vg, roll_.pos.x, y + rowH * 0.5f);
+			nvgLineTo(vg, roll_.pos.x + roll_.size.x, y + rowH * 0.5f);
 			nvgStrokeColor(vg, nvgRGBA(0x5a, 0x5a, 0x6e, pc == 0 ? 0x60 : 0x25));
 			nvgStrokeWidth(vg, 1.f);
 			nvgStroke(vg);
