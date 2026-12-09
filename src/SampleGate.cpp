@@ -257,6 +257,7 @@ struct SampleGate : Module {
 	bool sliceAnalysisPending_ = false;
 	int sliceAnalysisDelayFrames_ = 0;
 	int sliceLastIndex_ = -1;
+	int slicePlayEvent_ = -1;
 	int sliceHover_ = -1;
 	int sliceDrag_ = -1;
 	float audioZoom_ = 1.f;
@@ -328,6 +329,9 @@ struct SampleGate : Module {
 	// Fallback seconds per bar when no clock is available. Captured from the
 	// audio region so changing bar count preserves the notes' absolute beats.
 	float templateBarSeconds_ = 2.f;
+	// In Slice+Groove, pitch C0 + N semitones identifies templateSliceBase_+N.
+	// This lets a region start at any slice while retaining the staircase UI.
+	int templateSliceBase_ = 0;
 	bool templateValid_ = false;
 	bool templateSnapSemitones_ = true;
 	// Temporal snap for note starts, in beats. 0 = free, 4 = 1 bar,
@@ -342,6 +346,7 @@ struct SampleGate : Module {
 		int bars = 1;
 		bool independent = false;
 		float barSeconds = 2.f;
+		int sliceBase = 0;
 		std::vector<NoteEvent> notes;
 	};
 	std::vector<TemplateSnapshot> undoStack_;
@@ -617,6 +622,7 @@ struct SampleGate : Module {
 	}
 
 	void resetConverter() {
+		slicePlayEvent_ = -1;
 		convEnv_ = fastEnv_ = slowEnv_ = 0.f;
 		grooveCooldown_ = 0.f;
 		onsetArmed_ = true;
@@ -649,6 +655,7 @@ struct SampleGate : Module {
 		templateBars_ = 1;
 		templateIndependent_ = false;
 		templateBarSeconds_ = 2.f;
+		templateSliceBase_ = 0;
 		templatePhase_ = 0.0;
 		templatePrevGate_ = false;
 		templateVoiceCount_ = 1;
@@ -656,6 +663,7 @@ struct SampleGate : Module {
 		for (int i = 0; i < SG_MAX_CHORD_VOICES; i++)
 			templatePitch_[i] = 0.f;
 		templatePrevNote_ = -1;
+		slicePlayEvent_ = -1;
 		templateCycleActive_ = false;
 		recordNoteCount_ = 0;
 		recordOpenNote_ = -1;
@@ -697,6 +705,7 @@ struct SampleGate : Module {
 	void resetTemplateNoteStates() {
 		templatePrevNote_ = -1;
 		sliceLastIndex_ = -1;
+		slicePlayEvent_ = -1;
 		prevTemplatePhase_ = templateIndependent_ ? templatePhase_ : loopPhase(pos_);
 		for (int i = 0; i < SG_MAX_TEMPLATE_NOTES; i++)
 			templateNoteState_[i] = 0;
@@ -746,6 +755,72 @@ struct SampleGate : Module {
 
 	void linkTemplateToAudio() {
 		setTemplateBars(computeTemplateBars(), false);
+	}
+
+	// Frozen Slice+Groove playback: the template is the audio sequencer. The
+	// event position selects when to play and its staircase pitch selects which
+	// source slice to jump to. Each slice runs at natural rate and never reads
+	// beyond its own original end marker.
+	bool renderSliceSequence(float& outL, float& outR, float dt) {
+		bool audition = auditionActive_ && templateFrozen_ && !samples_.empty();
+		int mode = clamp((int)std::lround(params[MODE_PARAM].getValue()), 0, 2);
+		if (stretchMode_ != SGStretcher::SLICE || mode != 2 || !templateFrozen_ ||
+				!templateValid_ || templateNoteCount_ <= 0 || !(playing_ || audition))
+			return false;
+		outL = outR = 0.f;
+		double length = templateLengthSeconds();
+		if (length <= 0.0)
+			return true;
+		templatePhase_ += dt / length;
+		bool wrapped = templatePhase_ >= 1.0;
+		if (wrapped) {
+			if (!paramOn(LOOP_PARAM) && !audition) {
+				playing_ = false;
+				setParam(PLAY_PARAM, 0.f);
+				templatePhase_ = 0.0;
+				slicePlayEvent_ = -1;
+				pos_ = (double)startFrame();
+				return true;
+			}
+			templatePhase_ = std::fmod(templatePhase_, 1.0);
+		}
+		float phase = (float)templatePhase_;
+		int current = -1;
+		for (int i = 0; i < templateNoteCount_; i++) {
+			const NoteEvent& ev = template_[i];
+			if (phase >= ev.start && phase < ev.start + ev.duration) {
+				current = i;
+				break;
+			}
+		}
+		if (current < 0) {
+			slicePlayEvent_ = -1;
+			return true;
+		}
+		const NoteEvent& ev = template_[current];
+		int localSlice = (int)std::lround((ev.pitch[0] + 4.f) * 12.f);
+		int slice = templateSliceBase_ + localSlice;
+		if (slice < 0 || slice >= (int)sliceStarts_.size()) {
+			slicePlayEvent_ = current;
+			return true;
+		}
+		if (current != slicePlayEvent_ || wrapped) {
+			pos_ = (double)sliceStarts_[slice] * (double)(frames() - 1);
+			slicePlayEvent_ = current;
+		}
+		double sliceStart = (double)sliceStarts_[slice] * (double)(frames() - 1);
+		double sliceEnd = slice + 1 < (int)sliceStarts_.size()
+			? (double)sliceStarts_[slice + 1] * (double)(frames() - 1)
+			: (double)frames();
+		if (pos_ < sliceStart || pos_ >= sliceEnd)
+			return true;
+		int i0 = clamp((int)std::floor(pos_), 0, frames() - 1);
+		int i1 = clamp(i0 + 1, 0, std::max(i0, (int)sliceEnd - 1));
+		float frac = clampF((float)(pos_ - std::floor(pos_)), 0.f, 1.f);
+		outL = (samples_[i0 * 2] * (1.f - frac) + samples_[i1 * 2] * frac) * 5.f;
+		outR = (samples_[i0 * 2 + 1] * (1.f - frac) + samples_[i1 * 2 + 1] * frac) * 5.f;
+		pos_ += (double)wavSampleRate_ * (double)dt;
+		return true;
 	}
 
 	// Start a fresh recording cycle when playback crosses START.
@@ -823,6 +898,59 @@ struct SampleGate : Module {
 		recordNoteAge_ = 0.f;
 	}
 
+	// Slice+Groove does not need a realtime gate recording: each marker in the
+	// START/END region becomes one staircase event. C0 + N semitones selects
+	// slice templateSliceBase_ + N when the frozen template drives the audio.
+	void buildGrooveSliceTemplate() {
+		templateCycleActive_ = false;
+		recordOpenNote_ = -1;
+		templateNoteCount_ = 0;
+		templateSliceBase_ = 0;
+		int f = frames();
+		if (f < 2 || sliceStarts_.empty()) {
+			templateValid_ = false;
+			return;
+		}
+		int s = startFrame();
+		int e = endFrameClamped();
+		float regionStart = (float)s / (float)(f - 1);
+		float regionEnd = (float)e / (float)(f - 1);
+		float regionSpan = regionEnd - regionStart;
+		if (regionSpan <= 0.f) {
+			templateValid_ = false;
+			return;
+		}
+		int first = (int)(std::lower_bound(sliceStarts_.begin(), sliceStarts_.end(), regionStart) - sliceStarts_.begin());
+		int out = 0;
+		const int maxStaircase = 96; // C0 through the editor's eight octaves.
+		for (int i = first; i < (int)sliceStarts_.size() && out < maxStaircase; i++) {
+			float marker = sliceStarts_[i];
+			if (marker >= regionEnd)
+				break;
+			NoteEvent ev;
+			ev.start = clampF((marker - regionStart) / regionSpan, 0.f, 1.f);
+			ev.voices = 1;
+			ev.pitch[0] = -4.f + (float)out / 12.f;
+			ev.velocity = 1.f;
+			template_[out++] = ev;
+		}
+		templateSliceBase_ = first;
+		templateNoteCount_ = out;
+		for (int i = 0; i < out; i++) {
+			float next = i + 1 < out ? template_[i + 1].start : 1.f;
+			template_[i].duration = std::max(0.0005f, next - template_[i].start);
+			template_[i].gateEnd = next;
+		}
+		templateValid_ = out > 0;
+		templateIndependent_ = false;
+		double seconds = regionSeconds();
+		if (seconds > 0.0)
+			templateBarSeconds_ = clampF((float)(seconds / std::max(1, templateBars_)), 0.05f, 60.f);
+		templatePhase_ = 0.0;
+		templatePrevGate_ = false;
+		resetTemplateNoteStates();
+	}
+
 	// Finish the cycle at END: close the last note and publish it as the
 	// template that FREEZE will play back. Every note start produced by the
 	// live converter is kept: repeated notes at the same pitch must not be
@@ -830,6 +958,11 @@ struct SampleGate : Module {
 	void endTemplateCycle() {
 		if (!templateCycleActive_)
 			return;
+		int mode = clamp((int)std::lround(params[MODE_PARAM].getValue()), 0, 2);
+		if (stretchMode_ == SGStretcher::SLICE && mode == 2) {
+			buildGrooveSliceTemplate();
+			return;
+		}
 		closeRecordNote((double)endFrameClamped());
 		templateCycleActive_ = false;
 		recordOpenNote_ = -1;
@@ -1225,6 +1358,7 @@ struct SampleGate : Module {
 		s.bars = templateBars_;
 		s.independent = templateIndependent_;
 		s.barSeconds = templateBarSeconds_;
+		s.sliceBase = templateSliceBase_;
 		if (templateNoteCount_ > 0)
 			s.notes.assign(template_, template_ + templateNoteCount_);
 		return s;
@@ -1242,6 +1376,7 @@ struct SampleGate : Module {
 		templateBars_ = clamp(s.bars, 1, SG_MAX_TEMPLATE_BARS);
 		templateIndependent_ = s.independent;
 		templateBarSeconds_ = clampF(s.barSeconds, 0.05f, 60.f);
+		templateSliceBase_ = std::max(0, s.sliceBase);
 		templatePhase_ = 0.0;
 		templatePrevNote_ = -1;
 		prevTemplatePhase_ = 0.0;
@@ -2066,6 +2201,7 @@ struct SampleGate : Module {
 		}
 
 		float outL = 0.f, outR = 0.f;
+		bool sliceSequenceActive = false;
 		bool audition = auditionActive_ && templateFrozen_ && !samples_.empty();
 		if (recording_) {
 			samples_.push_back(clampF(inL / 5.f, -1.f, 1.f));
@@ -2087,7 +2223,10 @@ struct SampleGate : Module {
 			int s = audition ? auditionFrameStart() : startFrame();
 			int e = audition ? auditionFrameEnd() : endFrameClamped();
 			bool doLoop = audition || paramOn(LOOP_PARAM);
-			if (stretchMode_ != SGStretcher::TAPE && stretchMode_ != SGStretcher::SLICE && f > 0) {
+			sliceSequenceActive = renderSliceSequence(outL, outR, dt);
+			if (sliceSequenceActive) {
+				// The template has already driven both phase and audio position.
+			} else if (stretchMode_ != SGStretcher::TAPE && stretchMode_ != SGStretcher::SLICE && f > 0) {
 				// TRANX is a CV-only transpose: it never varispeeds the audio.
 				float pitch = 1.f;
 				float rateRatio = (float)(wavSampleRate_ / args.sampleRate);
@@ -2436,7 +2575,9 @@ struct SampleGate : Module {
 		// Template playback: freeze replaces the live converter with the
 		// recorded note events, synced to the loop speed.
 		if (templateValid_ && templateNoteCount_ > 0 && (playing_ || audition)) {
-			if (templateIndependent_) {
+			if (sliceSequenceActive) {
+				// renderSliceSequence() already advanced the phase this sample.
+			} else if (templateIndependent_) {
 				// A manually resized template has its own musical duration. It
 				// deliberately does not restart when the audio region wraps.
 				double length = currentTemplateBarSeconds() * (double)std::max(1, templateBars_);
@@ -2610,6 +2751,7 @@ struct SampleGate : Module {
 			json_object_set_new(obj, "bars", json_integer(templateBars_));
 			json_object_set_new(obj, "independent", json_boolean(templateIndependent_));
 			json_object_set_new(obj, "barSeconds", json_real(templateBarSeconds_));
+			json_object_set_new(obj, "sliceBase", json_integer(templateSliceBase_));
 			json_t* arr = json_array();
 			for (int i = 0; i < templateNoteCount_; i++) {
 				json_t* noteJ = json_object();
@@ -2707,6 +2849,7 @@ struct SampleGate : Module {
 		// Older patches have no independent transport fields.
 		templateIndependent_ = false;
 		templateBarSeconds_ = 2.f;
+		templateSliceBase_ = 0;
 		json_t* templateJ = json_object_get(rootJ, "template");
 		if (templateJ && json_is_object(templateJ)) {
 			json_t* barsJ = json_object_get(templateJ, "bars");
@@ -2718,6 +2861,9 @@ struct SampleGate : Module {
 			json_t* barSecondsJ = json_object_get(templateJ, "barSeconds");
 			if (barSecondsJ)
 				templateBarSeconds_ = clampF((float)json_number_value(barSecondsJ), 0.05f, 60.f);
+			json_t* sliceBaseJ = json_object_get(templateJ, "sliceBase");
+			if (sliceBaseJ)
+				templateSliceBase_ = std::max(0, (int)json_integer_value(sliceBaseJ));
 			json_t* notesJ = json_object_get(templateJ, "notes");
 			int n = notesJ ? (int)json_array_size(notesJ) : 0;
 			if (n > SG_MAX_TEMPLATE_NOTES) n = SG_MAX_TEMPLATE_NOTES;
@@ -3475,6 +3621,7 @@ struct SampleGateAudioArea : widget::Widget {
 		module_->sliceEdited_ = true;
 		module_->sliceAnalysisPending_ = false;
 		module_->sliceLastIndex_ = -1;
+		module_->slicePlayEvent_ = -1;
 	}
 
 	void onHover(const HoverEvent& e) override {

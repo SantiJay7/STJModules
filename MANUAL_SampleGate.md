@@ -89,9 +89,24 @@ Supported WAV formats: 8/16/24/32-bit PCM and 32-bit float.
 ## Slice mode
 
 Choose **Time stretch → Slice** in the context menu. Slice keeps the audio
-continuous at its natural rate and uses editable slice markers as the onsets
-for the Melody/Harmony/Groove converter and the CV template capture. Pitch and
-Harmony voicing still come from the normal analyzer during playback.
+continuous at its natural rate in Melody/Harmony and during live capture, using
+editable slice markers as the onsets for the converter and the CV template.
+Pitch and Harmony voicing still come from the normal analyzer during playback.
+
+With **Slice + Groove**, finishing a **FREEZE** capture instead builds a
+staircase template directly from the markers in the START/END region. The frozen
+template then sequences the audio itself:
+
+- Events start at **C0** and rise chromatically, one event per slice (up to 96).
+- An event's **horizontal position** determines when the slice plays; its
+  **pitch** determines which slice is heard. Move horizontally to retime or
+  reorder, vertically to select another slice, and Ctrl+drag to repeat slices.
+- The selected slice starts at its marker and plays at natural rate, never past
+  its original next marker. A shorter event cuts it; a longer event leaves
+  silence after the slice until the next event.
+- Only one slice plays at a time. With **LOOP** off, playback stops after one
+  pass through the template. All the normal editor snap, group and undo tools
+  remain available.
 
 - Markers are detected automatically when a sample is loaded or recorded while
   Slice is active.
