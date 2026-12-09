@@ -51,6 +51,7 @@ static constexpr float SG_PITCH_MAX_HZ = 3000.f;
 // is committed to the CV template. The YIN window is ~85 ms and the median
 // history needs a few updates, so 120 ms covers the transition.
 static constexpr float SG_RECORD_PITCH_SETTLE = 0.12f;
+static constexpr int SG_MAX_SLICES = 128;
 
 // Human-readable sync length. 4 beats = 1 bar in 4/4.
 static std::string sgSyncLengthName(int beats) {
@@ -145,6 +146,52 @@ static void sgWriteRecordingWav(const std::string& path, const std::vector<float
 	system::writeFile(path, data);
 }
 
+// Offline onset detector for Slice mode. The same fast/slow envelope idea as
+// the live Groove detector is used, but with a user-controlled threshold and
+// cooldown. A 3 ms look-back places the marker just before the detected rise.
+static std::vector<float> sgDetectSliceMarkers(const std::vector<float>& samples, float sampleRate, float sensitivity) {
+	std::vector<float> markers;
+	size_t frames = samples.size() / 2;
+	if (frames < 2 || sampleRate <= 0.f)
+		return markers;
+	markers.push_back(0.f);
+	float sens = clamp(sensitivity, 0.f, 100.f) / 100.f;
+	float ratio = 3.2f - 2.0f * sens;
+	float absThreshold = 0.012f - 0.010f * sens;
+	float cooldownSeconds = 0.090f - 0.065f * sens;
+	int cooldown = 0;
+	int cooldownFrames = std::max(1, (int)(cooldownSeconds * sampleRate));
+	float fast = 0.f, slow = 0.f;
+	float fastCoeff = 1.f - expf(-1.f / (0.0015f * sampleRate));
+	float slowCoeff = 1.f - expf(-1.f / (0.080f * sampleRate));
+	bool armed = true;
+	float rearmRatio = 1.15f - 0.10f * sens;
+	size_t minSpacing = std::max(1, (int)(cooldownSeconds * sampleRate * 0.5f));
+	for (size_t i = 0; i < frames; i++) {
+		float level = std::max(std::fabs(samples[i * 2]), std::fabs(samples[i * 2 + 1]));
+		fast += (level - fast) * fastCoeff;
+		slow += (level - slow) * slowCoeff;
+		if (cooldown > 0)
+			cooldown--;
+		if (fast < slow * rearmRatio + 0.0015f)
+			armed = true;
+		if (armed && cooldown <= 0 && fast > absThreshold && fast > slow * ratio + 0.004f) {
+			size_t lookBack = (size_t)(0.003f * sampleRate);
+			size_t onset = i > lookBack ? i - lookBack : 0;
+			if (onset + minSpacing >= frames)
+				onset = frames > minSpacing + 1 ? frames - minSpacing - 1 : 0;
+			float phase = (float)onset / (float)(frames - 1);
+			float last = markers.empty() ? -1.f : markers.back();
+			float minPhase = (float)minSpacing / (float)(frames - 1);
+			if (phase > last + minPhase && markers.size() < SG_MAX_SLICES)
+				markers.push_back(phase);
+			armed = false;
+			cooldown = cooldownFrames;
+		}
+	}
+	return markers;
+}
+
 struct SampleGate : Module {
 	enum ParamIds {
 		START_PARAM,
@@ -200,6 +247,20 @@ struct SampleGate : Module {
 	bool saveRecordingWithPatch_ = false;
 	bool recordingSavePending_ = false;
 	uint64_t recordingGeneration_ = 0;
+
+	// Slice engine: onset markers are normalized to the whole sample, so they
+	// survive sample-rate changes and START/END edits. Detection is deferred to
+	// the UI thread. The zoom/hover fields are UI-only and are not persisted.
+	std::vector<float> sliceStarts_;
+	float sliceSensitivity_ = 50.f;
+	bool sliceEdited_ = false;
+	bool sliceAnalysisPending_ = false;
+	int sliceAnalysisDelayFrames_ = 0;
+	int sliceLastIndex_ = -1;
+	int sliceHover_ = -1;
+	int sliceDrag_ = -1;
+	float audioZoom_ = 1.f;
+	float audioScroll_ = 0.f;
 
 	double pos_ = 0.0;
 	bool playing_ = false;
@@ -385,7 +446,8 @@ struct SampleGate : Module {
 	// Clock pulses within the current bar. 0 means the next edge is time 1.
 	int clockBarPulse_ = 0;
 
-	// Time-stretch playback. 0 = tape/varispeed, 1 = WSOLA, 2 = phase vocoder.
+	// Time-stretch playback. 0 = tape/varispeed, 1 = WSOLA, 2 = phase vocoder
+	// (disabled), 3 = Slice (continuous audio with slice-driven onsets).
 	int stretchMode_ = 0;
 	SGStretcher stretcher_;
 	bool stretchNeedsReset_ = true;
@@ -634,6 +696,7 @@ struct SampleGate : Module {
 
 	void resetTemplateNoteStates() {
 		templatePrevNote_ = -1;
+		sliceLastIndex_ = -1;
 		prevTemplatePhase_ = templateIndependent_ ? templatePhase_ : loopPhase(pos_);
 		for (int i = 0; i < SG_MAX_TEMPLATE_NOTES; i++)
 			templateNoteState_[i] = 0;
@@ -809,6 +872,8 @@ struct SampleGate : Module {
 	// END so the whole cycle is always recorded, regardless of when the
 	// button was pressed.
 	void handleLoopWrap(bool willLoop) {
+		if (stretchMode_ == SGStretcher::SLICE)
+			sliceLastIndex_ = -1;
 		if (!paramOn(FREEZE_PARAM)) {
 			endTemplateCycle();
 			if (willLoop)
@@ -876,6 +941,10 @@ struct SampleGate : Module {
 		if (recording_) return;
 		recordingGeneration_++;
 		recordingSavePending_ = false;
+		sliceStarts_.clear();
+		sliceEdited_ = false;
+		sliceAnalysisPending_ = false;
+		sliceLastIndex_ = -1;
 		samples_.clear();
 		size_t maxFrames = (size_t)(SG_MAX_RECORD_SECONDS * sampleRate);
 		if (maxFrames > 0) samples_.reserve(maxFrames * 2);
@@ -904,6 +973,8 @@ struct SampleGate : Module {
 				normalizeSample();
 			if (saveRecordingWithPatch_)
 				recordingSavePending_ = true;
+			if (stretchMode_ == SGStretcher::SLICE)
+				requestSliceAnalysis(true, true);
 		} else {
 			sampleFrames_ = 0.f;
 			sampleName_.clear();
@@ -994,6 +1065,60 @@ struct SampleGate : Module {
 		INFO("SampleGate: recording saved to %s", path.c_str());
 		return true;
 	}
+
+	void requestSliceAnalysis(bool force, bool immediate) {
+		std::lock_guard<std::recursive_mutex> lock(mutex_);
+		if (frames() <= 0)
+			return;
+		if (force)
+			sliceEdited_ = false;
+		if (sliceEdited_ && !force)
+			return;
+		sliceAnalysisPending_ = true;
+		sliceAnalysisDelayFrames_ = immediate ? 0 : 12;
+	}
+
+	void processPendingSliceAnalysis() {
+		std::vector<float> audio;
+		float sampleRate = 0.f, sensitivity = 50.f;
+		uint64_t generation = 0;
+		{
+			std::lock_guard<std::recursive_mutex> lock(mutex_);
+			if (!sliceAnalysisPending_)
+				return;
+			if (sliceAnalysisDelayFrames_ > 0) {
+				sliceAnalysisDelayFrames_--;
+				return;
+			}
+			sliceAnalysisPending_ = false;
+			if (samples_.empty()) {
+				sliceStarts_.clear();
+				return;
+			}
+			audio = samples_;
+			sampleRate = wavSampleRate_;
+			sensitivity = sliceSensitivity_;
+			generation = recordingGeneration_;
+		}
+		std::vector<float> detected = sgDetectSliceMarkers(audio, sampleRate, sensitivity);
+		std::lock_guard<std::recursive_mutex> lock(mutex_);
+		if (generation == recordingGeneration_) {
+			sliceStarts_.swap(detected);
+			sliceEdited_ = false;
+			sliceLastIndex_ = -1;
+		}
+	}
+
+	// Current slice under the playback head, using whole-sample normalized
+	// markers. A binary search keeps this cheap even with 128 slices.
+	int sliceIndexAtPosition(double pos) {
+		if (sliceStarts_.empty() || frames() < 2)
+			return -1;
+		float phase = clampF((float)(pos / (double)(frames() - 1)), 0.f, 1.f);
+		auto it = std::upper_bound(sliceStarts_.begin(), sliceStarts_.end(), phase);
+		return (int)(it - sliceStarts_.begin()) - 1;
+	}
+
 	// PLAY is the only transport that starts the sample. LOOP is a mode:
 	// it makes playback repeat while PLAY is running, but never starts it.
 	void startPlayback() {
@@ -1301,6 +1426,10 @@ struct SampleGate : Module {
 				std::lock_guard<std::recursive_mutex> lock(mutex_);
 				recordingGeneration_++;
 				recordingSavePending_ = false;
+				sliceStarts_.clear();
+				sliceEdited_ = false;
+				sliceAnalysisPending_ = false;
+				sliceLastIndex_ = -1;
 				samples_.swap(newSamples);
 				sampleFrames_ = (float)frameCount;
 				wavSampleRate_ = (float)sampleRate;
@@ -1323,6 +1452,8 @@ struct SampleGate : Module {
 				recordQuantized_ = false;
 				if (normalizeAudio_)
 					normalizeSample();
+				if (stretchMode_ == SGStretcher::SLICE)
+					requestSliceAnalysis(true, true);
 			}
 			return true;
 		} catch (std::exception&) {
@@ -1349,6 +1480,10 @@ struct SampleGate : Module {
 		std::lock_guard<std::recursive_mutex> lock(mutex_);
 		recordingGeneration_++;
 		recordingSavePending_ = false;
+		sliceStarts_.clear();
+		sliceEdited_ = false;
+		sliceAnalysisPending_ = false;
+		sliceLastIndex_ = -1;
 		samples_.clear();
 		sampleFrames_ = 0.f;
 		wavSampleRate_ = 48000.f;
@@ -1952,7 +2087,7 @@ struct SampleGate : Module {
 			int s = audition ? auditionFrameStart() : startFrame();
 			int e = audition ? auditionFrameEnd() : endFrameClamped();
 			bool doLoop = audition || paramOn(LOOP_PARAM);
-			if (stretchMode_ != 0 && f > 0) {
+			if (stretchMode_ != SGStretcher::TAPE && stretchMode_ != SGStretcher::SLICE && f > 0) {
 				// TRANX is a CV-only transpose: it never varispeeds the audio.
 				float pitch = 1.f;
 				float rateRatio = (float)(wavSampleRate_ / args.sampleRate);
@@ -2003,9 +2138,10 @@ struct SampleGate : Module {
 				frac = clampF(frac, 0.f, 1.f);
 				outL = (samples_[i0 * 2] * (1.f - frac) + samples_[i1 * 2] * frac) * 5.f;
 				outR = (samples_[i0 * 2 + 1] * (1.f - frac) + samples_[i1 * 2 + 1] * frac) * 5.f;
-				// TRANX is a CV-only transpose: playback rate follows only
-				// the clock sync, never the transpose input.
-				double rate = (double)wavSampleRate_ / args.sampleRate * (double)syncRate_;
+				// TRANX is a CV-only transpose. Slice plays continuous audio at
+				// its natural rate; Tape alone applies varispeed clock sync.
+				double rate = (double)wavSampleRate_ / args.sampleRate *
+					(double)(stretchMode_ == SGStretcher::SLICE ? 1.f : syncRate_);
 				if (rate < 0.001) rate = 0.001;
 				if (rate > 64.0) rate = 64.0;
 				pos_ += rate;
@@ -2092,6 +2228,17 @@ struct SampleGate : Module {
 			onsetArmed_ = false;
 			grooveCooldown_ = 0.030f;
 		}
+		if (stretchMode_ == SGStretcher::SLICE && playing_) {
+			// In Slice, edited markers replace the realtime transient detector.
+			// Pitch and Harmony voicing still come from the normal analyzer.
+			onset = false;
+			int slice = sliceIndexAtPosition(pos_);
+			if (slice >= 0 && slice != sliceLastIndex_)
+				onset = true;
+			sliceLastIndex_ = slice;
+		} else {
+			sliceLastIndex_ = -1;
+		}
 		// Set by the converter whenever a new note is articulated. The template
 		// recorder uses this instead of the raw onset so it captures exactly
 		// what the live gate plays, including legato pitch changes in Envelope
@@ -2104,7 +2251,7 @@ struct SampleGate : Module {
 		// Sample & hold: capture the SH input on accepted onsets. In Harmony
 		// the lockout also blocks a new sample to avoid rolls/redobles.
 		if (onset && random01() < prob && inputs[SH_INPUT].isConnected()) {
-			if (mode != 1 || harmonyLockout_ <= 0.f)
+			if (mode != 1 || harmonyLockout_ <= 0.f || stretchMode_ == SGStretcher::SLICE)
 				shValue_ = inputs[SH_INPUT].getVoltage();
 		}
 
@@ -2148,7 +2295,7 @@ struct SampleGate : Module {
 				for (int i = 0; i < chordCount_; i++)
 					stableChordVoct_[i] = chordVoct_[i];
 			}
-			if (onset && harmonyLockout_ <= 0.f) {
+			if (onset && (harmonyLockout_ <= 0.f || stretchMode_ == SGStretcher::SLICE)) {
 				noteStart = true;
 				if (chordCount_ > 0) {
 					// Commit only the 2 most stable voices at onset to avoid
@@ -2450,6 +2597,14 @@ struct SampleGate : Module {
 		json_object_set_new(rootJ, "pitchSensitivity", json_real(pitchSensitivity_));
 		json_object_set_new(rootJ, "templateSnapSemitones", json_boolean(templateSnapSemitones_));
 		json_object_set_new(rootJ, "templateSnapBeats", json_real(templateSnapBeats_));
+		json_object_set_new(rootJ, "sliceSensitivity", json_real(sliceSensitivity_));
+		json_object_set_new(rootJ, "sliceEdited", json_boolean(sliceEdited_));
+		if (!sliceStarts_.empty()) {
+			json_t* slicesJ = json_array();
+			for (float slice : sliceStarts_)
+				json_array_append_new(slicesJ, json_real(slice));
+			json_object_set_new(rootJ, "slices", slicesJ);
+		}
 		if (templateValid_ && templateNoteCount_ > 0) {
 			json_t* obj = json_object();
 			json_object_set_new(obj, "bars", json_integer(templateBars_));
@@ -2513,7 +2668,7 @@ struct SampleGate : Module {
 			int v = (int)json_integer_value(stretchModeJ);
 			// The phase vocoder is not exposed while its output is still
 			// unvalidated; never restore a patch into that engine.
-			stretchMode_ = (v == SGStretcher::WSOLA) ? SGStretcher::WSOLA : SGStretcher::TAPE;
+			stretchMode_ = (v == SGStretcher::WSOLA || v == SGStretcher::SLICE) ? v : SGStretcher::TAPE;
 		}
 		json_t* gateDurationJ = json_object_get(rootJ, "gateDuration");
 		if (gateDurationJ) {
@@ -2546,6 +2701,9 @@ struct SampleGate : Module {
 		json_t* snapBeatsJ = json_object_get(rootJ, "templateSnapBeats");
 		if (snapBeatsJ)
 			templateSnapBeats_ = clampF((float)json_real_value(snapBeatsJ), 0.f, 4.f);
+		json_t* sliceSensitivityJ = json_object_get(rootJ, "sliceSensitivity");
+		if (sliceSensitivityJ)
+			sliceSensitivity_ = clampF((float)json_number_value(sliceSensitivityJ), 0.f, 100.f);
 		// Older patches have no independent transport fields.
 		templateIndependent_ = false;
 		templateBarSeconds_ = 2.f;
@@ -2649,6 +2807,28 @@ struct SampleGate : Module {
 			resetPitchTracking();
 			resetConverter();
 		}
+		// loadWav() resets slice state, so restore the manual-edit flag here,
+		// after the sample and its markers have been loaded.
+		json_t* sliceEditedJ = json_object_get(rootJ, "sliceEdited");
+		if (sliceEditedJ)
+			sliceEdited_ = json_boolean_value(sliceEditedJ);
+		json_t* slicesJ = json_object_get(rootJ, "slices");
+		if (slicesJ && json_is_array(slicesJ)) {
+			sliceStarts_.clear();
+			int n = std::min((int)json_array_size(slicesJ), SG_MAX_SLICES);
+			for (int i = 0; i < n; i++) {
+				json_t* v = json_array_get(slicesJ, i);
+				if (v)
+					sliceStarts_.push_back(clampF((float)json_number_value(v), 0.f, 1.f));
+			}
+			std::sort(sliceStarts_.begin(), sliceStarts_.end());
+			sliceStarts_.erase(std::unique(sliceStarts_.begin(), sliceStarts_.end()), sliceStarts_.end());
+			sliceLastIndex_ = -1;
+		}
+		// Restored markers are authoritative, including an intentionally empty
+		// edited set; do not immediately overwrite them with auto-detection.
+		if (sliceEdited_ || !sliceStarts_.empty())
+			sliceAnalysisPending_ = false;
 		// Rack restores params before calling dataFromJson(). Without syncing
 		// this cache, the first process() call would see FREEZE as a fresh
 		// press, clear the template we just loaded and arm a new capture.
@@ -3166,6 +3346,18 @@ struct SGFloatQuantity : Quantity {
 	std::string getDisplayValueString() override { return string::f("%.0f", *value); }
 };
 
+struct SGSliceSensitivityQuantity : SGFloatQuantity {
+	SampleGate* module_;
+	explicit SGSliceSensitivityQuantity(SampleGate* m)
+		: SGFloatQuantity(&m->sliceSensitivity_, 0.f, 100.f, 50.f, "Slice sensitivity"), module_(m) {}
+	void setValue(float v) override {
+		SGFloatQuantity::setValue(v);
+		// Automatic re-detection is debounced and never overwrites markers
+		// that the user has edited manually.
+		module_->requestSliceAnalysis(false, false);
+	}
+};
+
 // Gate duration as a full-width slider. The far left is Envelope follow, then
 // 5 ms..2 s mapped logarithmically so short gates keep useful resolution.
 struct SGGateDurationQuantity : Quantity {
@@ -3226,6 +3418,152 @@ struct SampleGateNormalizeArea : widget::OpaqueWidget {
 	}
 };
 
+// Audio-window interaction for Slice markers and waveform zoom. This is a
+// plain Widget (not OpaqueWidget) so clicks outside Slice still fall through
+// to ModuleWidget and can move the module normally.
+struct SampleGateAudioArea : widget::Widget {
+	SampleGate* module_ = NULL;
+	Vec dragPos_ = Vec(0.f, 0.f);
+	Vec hoverPos_ = Vec(0.f, 0.f);
+	GLFWcursor* hCursor_ = NULL;
+
+	explicit SampleGateAudioArea(SampleGate* m) : module_(m) {
+		hCursor_ = glfwCreateStandardCursor(GLFW_HRESIZE_CURSOR);
+	}
+	~SampleGateAudioArea() {
+		if (hCursor_)
+			glfwDestroyCursor(hCursor_);
+	}
+
+	float viewSize() const {
+		return module_ ? 1.f / clamp(module_->audioZoom_, 1.f, 64.f) : 1.f;
+	}
+	float xToSample(float x) const {
+		return module_ ? module_->audioScroll_ + (x - 8.f) / 232.f * viewSize() : 0.f;
+	}
+	void clampView() {
+		if (!module_)
+			return;
+		module_->audioZoom_ = clamp(module_->audioZoom_, 1.f, 64.f);
+		module_->audioScroll_ = clamp(module_->audioScroll_, 0.f, 1.f - viewSize());
+	}
+	int sliceAt(float x) {
+		if (!module_ || module_->stretchMode_ != SGStretcher::SLICE)
+			return -1;
+		std::lock_guard<std::recursive_mutex> lock(module_->mutex_);
+		int best = -1;
+		float bestDist = 5.f;
+		float vs = viewSize();
+		for (int i = 0; i < (int)module_->sliceStarts_.size(); i++) {
+			float sx = 8.f + (module_->sliceStarts_[i] - module_->audioScroll_) / vs * 232.f;
+			float dist = fabsf(sx - x);
+			if (dist < bestDist) {
+				bestDist = dist;
+				best = i;
+			}
+		}
+		return best;
+	}
+	void setHoverCursor(bool resize) {
+		if (APP && APP->window)
+			glfwSetCursor(APP->window->win, resize ? hCursor_ : NULL);
+	}
+	void markEdited() {
+		module_->sliceEdited_ = true;
+		module_->sliceAnalysisPending_ = false;
+		module_->sliceLastIndex_ = -1;
+	}
+
+	void onHover(const HoverEvent& e) override {
+		hoverPos_ = e.pos;
+		if (module_ && module_->stretchMode_ == SGStretcher::SLICE) {
+			module_->sliceHover_ = sliceAt(e.pos.x);
+			setHoverCursor(module_->sliceHover_ >= 0);
+		} else {
+			setHoverCursor(false);
+		}
+	}
+	void onLeave(const LeaveEvent& e) override {
+		if (module_)
+			module_->sliceHover_ = -1;
+		setHoverCursor(false);
+	}
+	void onHoverScroll(const HoverScrollEvent& e) override {
+		if (!module_)
+			return;
+		std::lock_guard<std::recursive_mutex> lock(module_->mutex_);
+		float oldSize = viewSize();
+		float anchor = xToSample(e.pos.x);
+		if (APP->window->getMods() & RACK_MOD_SHIFT) {
+			module_->audioScroll_ += (e.scrollDelta.y > 0.f ? -0.15f : 0.15f) * oldSize;
+		} else {
+			module_->audioZoom_ *= e.scrollDelta.y > 0.f ? 2.f : 0.5f;
+			clampView();
+			float newSize = viewSize();
+			module_->audioScroll_ = anchor - (e.pos.x - 8.f) / 232.f * newSize;
+		}
+		clampView();
+		e.consume(this);
+	}
+	void onButton(const ButtonEvent& e) override {
+		if (!module_ || module_->stretchMode_ != SGStretcher::SLICE)
+			return;
+		if (e.button != GLFW_MOUSE_BUTTON_LEFT)
+			return;
+		if (e.action == GLFW_PRESS) {
+			hoverPos_ = e.pos;
+			module_->sliceDrag_ = sliceAt(e.pos.x);
+			dragPos_ = e.pos;
+			e.consume(this);
+		} else if (e.action == GLFW_RELEASE) {
+			module_->sliceDrag_ = -1;
+			e.consume(this);
+		}
+	}
+	void onDoubleClick(const DoubleClickEvent& e) override {
+		if (!module_ || module_->stretchMode_ != SGStretcher::SLICE)
+			return;
+		std::lock_guard<std::recursive_mutex> lock(module_->mutex_);
+		int idx = sliceAt(hoverPos_.x);
+		if (idx >= 0) {
+			module_->sliceStarts_.erase(module_->sliceStarts_.begin() + idx);
+			module_->sliceHover_ = module_->sliceDrag_ = -1;
+			setHoverCursor(false);
+		} else if (hoverPos_.y >= 24.f && hoverPos_.y <= 56.f && module_->frames() > 1) {
+			float phase = clamp(xToSample(hoverPos_.x), 0.f, 1.f);
+			auto it = std::upper_bound(module_->sliceStarts_.begin(), module_->sliceStarts_.end(), phase);
+			module_->sliceStarts_.insert(it, phase);
+		} else {
+			return;
+		}
+		markEdited();
+		e.consume(this);
+	}
+	void onDragMove(const DragMoveEvent& e) override {
+		if (!module_ || module_->sliceDrag_ < 0)
+			return;
+		dragPos_ = dragPos_.plus(e.mouseDelta);
+		std::lock_guard<std::recursive_mutex> lock(module_->mutex_);
+		int idx = module_->sliceDrag_;
+		if (idx >= (int)module_->sliceStarts_.size())
+			return;
+		float minPhase = module_->frames() > 1 ? 1.f / (float)(module_->frames() - 1) : 0.0001f;
+		float lo = idx > 0 ? module_->sliceStarts_[idx - 1] + minPhase : 0.f;
+		float hi = idx + 1 < (int)module_->sliceStarts_.size() ? module_->sliceStarts_[idx + 1] - minPhase : 1.f;
+		float phase = clamp(xToSample(dragPos_.x), lo, hi);
+		if (phase != module_->sliceStarts_[idx]) {
+			module_->sliceStarts_[idx] = phase;
+			markEdited();
+		}
+		e.consume(this);
+	}
+	void onDragEnd(const DragEndEvent& e) override {
+		if (module_)
+			module_->sliceDrag_ = -1;
+		e.consume(this);
+	}
+};
+
 struct SampleGateWidget : ModuleWidget {
 	SampleGate* module_ = NULL;
 	SampleGateEditor* editor_ = NULL;
@@ -3278,6 +3616,11 @@ struct SampleGateWidget : ModuleWidget {
 		addOutput(createOutputCentered<PJ301MPort>(Vec(160, 342), module, SampleGate::VELOCITY_OUT));
 		addOutput(createOutputCentered<PJ301MPort>(Vec(198, 342), module, SampleGate::V_OCT_OUT));
 		addOutput(createOutputCentered<PJ301MPort>(Vec(235, 342), module, SampleGate::GATE_OUT));
+
+		// Waveform zoom and Slice marker editing area.
+		SampleGateAudioArea* audioArea = new SampleGateAudioArea(module);
+		audioArea->box = Rect(Vec(11.f, 72.f), Vec(248.f, 70.f));
+		addChild(audioArea);
 
 		// Normalize checkbox hit area in the audio window.
 		SampleGateNormalizeArea* normalizeArea = new SampleGateNormalizeArea(module);
@@ -3399,6 +3742,10 @@ struct SampleGateWidget : ModuleWidget {
 		bool sampleOk = false, recording = false, playing = false;
 		bool clockConnected = false, clockActive = false;
 		bool normalizeOn = false, qPending = false, qRecording = false;
+		bool sliceMode = false, slicePending = false;
+		std::vector<float> slices;
+		int sliceHover = -1, sliceDrag = -1;
+		float audioViewStart = 0.f, audioViewSize = 1.f;
 		int qPulseCount = 0, qPpqn = 1;
 		float clockBpm = 0.f, clockPulse = 0.f, clockSyncRatio = 1.f;
 		int clockMode = 0, clockSyncBeats = 4;
@@ -3413,6 +3760,9 @@ struct SampleGateWidget : ModuleWidget {
 		float y0 = waveTop + 27.f, y1 = waveBottom - 16.f;
 		float w = x1 - x0, h = y1 - y0, cy = (y0 + y1) * 0.5f;
 		float markerTop = waveTop + 5.f, markerBottom = waveBottom - 16.f;
+		auto audioX = [&](float phase) {
+			return x0 + (phase - audioViewStart) / audioViewSize * w;
+		};
 
 		if (m) {
 			std::lock_guard<std::recursive_mutex> lock(m->mutex_);
@@ -3437,14 +3787,27 @@ struct SampleGateWidget : ModuleWidget {
 			clockMode = m->clockMode_;
 			clockSyncBeats = m->clockSyncBeats_;
 			clockSyncRatio = m->clockSyncRatio();
+			float audioZoom = clamp(m->audioZoom_, 1.f, 64.f);
+			audioViewSize = 1.f / audioZoom;
+			audioViewStart = clamp(m->audioScroll_, 0.f, 1.f - audioViewSize);
+			sliceMode = m->stretchMode_ == SGStretcher::SLICE;
+			slicePending = m->sliceAnalysisPending_;
+			if (sliceMode) {
+				slices = m->sliceStarts_;
+				sliceHover = m->sliceHover_;
+				sliceDrag = m->sliceDrag_;
+			}
 			if (sampleOk) {
 				// Min/max envelope: sampling a few points per pixel column keeps
 				// the overview stable for long or high-frequency samples without
 				// scanning hundreds of thousands of frames every UI frame.
 				const int pointsPerColumn = 16;
+				int viewFirst = clamp((int)(audioViewStart * frames), 0, frames - 1);
+				int viewLast = clamp((int)std::ceil((audioViewStart + audioViewSize) * frames), viewFirst + 1, frames);
+				int viewFrames = viewLast - viewFirst;
 				for (int i = 0; i < wavePoints; i++) {
-					int a = (int)((int64_t)i * frames / wavePoints);
-					int b = (int)((int64_t)(i + 1) * frames / wavePoints);
+					int a = viewFirst + (int)((int64_t)i * viewFrames / wavePoints);
+					int b = viewFirst + (int)((int64_t)(i + 1) * viewFrames / wavePoints);
 					if (a >= frames) a = frames - 1;
 					if (b <= a) b = a + 1;
 					if (b > frames) b = frames;
@@ -3502,9 +3865,29 @@ struct SampleGateWidget : ModuleWidget {
 			nvgStrokeWidth(vg, 1.1f);
 			nvgStroke(vg);
 
+			// Slice markers share the zoomed audio coordinate system.
+			if (sliceMode) {
+				float previousX = -1e9f;
+				for (int i = 0; i < (int)slices.size(); i++) {
+					float x = audioX(slices[i]);
+					if (x < x0 - 2.f || x > x1 + 2.f)
+						continue;
+					bool active = i == sliceHover || i == sliceDrag;
+					nvgBeginPath(vg);
+					nvgMoveTo(vg, x, y0);
+					nvgLineTo(vg, x, y1);
+					nvgStrokeColor(vg, active ? nvgRGB(0xff, 0xe0, 0x80) : nvgRGBA(0x46, 0xc8, 0xd9, 0xb0));
+					nvgStrokeWidth(vg, active ? 2.f : 1.f);
+					nvgStroke(vg);
+					if (audioViewSize < 0.25f && x - previousX > 24.f)
+						textLeft(x + 2.f, y0 + 3.f, string::f("%d", i + 1).c_str(), dim, 6.f);
+					previousX = x;
+				}
+			}
+
 			// Start and end marker lines, spanning the display height.
-			float sx = x0 + clamp(m->params[SampleGate::START_PARAM].getValue(), 0.f, 1.f) * w;
-			float ex = x0 + clamp(m->params[SampleGate::END_PARAM].getValue(), 0.f, 1.f) * w;
+			float sx = audioX(clamp(m->params[SampleGate::START_PARAM].getValue(), 0.f, 1.f));
+			float ex = audioX(clamp(m->params[SampleGate::END_PARAM].getValue(), 0.f, 1.f));
 			nvgBeginPath(vg);
 			nvgMoveTo(vg, sx, markerTop);
 			nvgLineTo(vg, sx, markerBottom);
@@ -3520,7 +3903,7 @@ struct SampleGateWidget : ModuleWidget {
 
 			// Playhead.
 			if (playing) {
-				float pxpos = x0 + (float)(playPos / (double)frames) * w;
+				float pxpos = audioX((float)(playPos / (double)frames));
 				if (pxpos < x0) pxpos = x0;
 				if (pxpos > x1) pxpos = x1;
 				nvgBeginPath(vg);
@@ -3565,14 +3948,19 @@ struct SampleGateWidget : ModuleWidget {
 				? string::f("Q-REC %d/%d bars", beatsDone / 4 + 1, totalBeats / 4)
 				: string::f("Q-REC %d/%d beats", beatsDone + 1, totalBeats);
 			textRight(dx + dw - 8.f, waveBottom - 7.f, q.c_str(), nvgRGB(0xff, 0x60, 0x60), 6.5f);
+		} else if (sliceMode) {
+			std::string s = slicePending ? "Analyzing slices..." : string::f("%d slices", (int)slices.size());
+			textRight(dx + dw - 8.f, waveBottom - 7.f, s.c_str(), dim, 6.5f);
 		}
 		if (clockConnected) {
 			std::string left;
 			std::string length = sgSyncLengthName(clockSyncBeats);
 			if (clockMode == 0) {
-				// When the clock stops, the last tempo is held so the loop does
-				// not jump in pitch; the dim BPM indicates the clock is idle.
-				if (clockBpm > 0.f && !clockActive)
+				// Slice plays at natural rate; the clock remains available for
+				// bar lengths, Q-REC and independent templates, not varispeed.
+				if (m->stretchMode_ == SGStretcher::SLICE)
+					left = "SLICE " + length;
+				else if (clockBpm > 0.f && !clockActive)
 					left = "HOLD " + length;
 				else
 					left = "SYNC " + length;
@@ -3582,9 +3970,9 @@ struct SampleGateWidget : ModuleWidget {
 			else
 				left = "IGNORE";
 			std::string right = clockBpm > 0.f ? string::f("%.1f BPM", clockBpm) : "CLK --";
-			if (clockMode == 0 && clockBpm > 0.f && fabsf(clockSyncRatio - 1.f) > 0.005f)
+			if (clockMode == 0 && m->stretchMode_ != SGStretcher::SLICE && clockBpm > 0.f && fabsf(clockSyncRatio - 1.f) > 0.005f)
 				right += string::f("  %.2fx", clockSyncRatio);
-			if (clockMode == 0 && m->stretchMode_ != SGStretcher::TAPE)
+			if (clockMode == 0 && m->stretchMode_ != SGStretcher::TAPE && m->stretchMode_ != SGStretcher::SLICE)
 				left += (m->stretchMode_ == SGStretcher::WSOLA) ? " [WSOLA]" : " [PV]";
 			NVGcolor clockColor = clockPulse > 0.f ? gold : (clockActive ? light : dim);
 			textLeft(dx + 8.f, dy + 9.f, left.c_str(), clockColor, 6.5f);
@@ -3770,6 +4158,7 @@ struct SampleGateWidget : ModuleWidget {
 		switch (module_->stretchMode_) {
 			case SGStretcher::TAPE: return "Tape";
 			case SGStretcher::WSOLA: return "Drums";
+			case SGStretcher::SLICE: return "Slice";
 			default: return "Tonal";
 		}
 	}
@@ -3777,8 +4166,11 @@ struct SampleGateWidget : ModuleWidget {
 	void applyStretchMode(int mode) {
 		if (module_) {
 			// PHASE_VOCODER is intentionally disabled in the menu.
-			module_->stretchMode_ = (mode == SGStretcher::WSOLA) ? SGStretcher::WSOLA : SGStretcher::TAPE;
+			module_->stretchMode_ = (mode == SGStretcher::WSOLA || mode == SGStretcher::SLICE) ? mode : SGStretcher::TAPE;
 			module_->stretchNeedsReset_ = true;
+			module_->sliceLastIndex_ = -1;
+			if (mode == SGStretcher::SLICE && module_->sliceStarts_.empty())
+				module_->requestSliceAnalysis(false, true);
 		}
 	}
 
@@ -3792,6 +4184,7 @@ struct SampleGateWidget : ModuleWidget {
 		std::string error;
 		if (module_->processPendingRecordingSave(error) && !error.empty())
 			osdialog_message(OSDIALOG_WARNING, OSDIALOG_OK, error.c_str());
+		module_->processPendingSliceAnalysis();
 	}
 
 	void chooseRecordingFolder() {
@@ -3901,9 +4294,19 @@ struct SampleGateWidget : ModuleWidget {
 					[=]() { return m->stretchMode_ == SGStretcher::TAPE; }, [=]() { applyStretchMode(SGStretcher::TAPE); }));
 				menu->addChild(createCheckMenuItem("Drums (WSOLA)", "",
 					[=]() { return m->stretchMode_ == SGStretcher::WSOLA; }, [=]() { applyStretchMode(SGStretcher::WSOLA); }));
+				menu->addChild(createCheckMenuItem("Slice", "",
+					[=]() { return m->stretchMode_ == SGStretcher::SLICE; }, [=]() { applyStretchMode(SGStretcher::SLICE); }));
 				menu->addChild(createCheckMenuItem("Tonal (phase vocoder)", "",
 					[=]() { return m->stretchMode_ == SGStretcher::PHASE_VOCODER; }, [=]() { applyStretchMode(SGStretcher::PHASE_VOCODER); }, true, false));
 			}));
+			if (m->stretchMode_ == SGStretcher::SLICE) {
+				ui::Slider* sSlices = new ui::Slider;
+				sSlices->quantity = new SGSliceSensitivityQuantity(m);
+				sSlices->box.size.x = 220.f;
+				menu->addChild(sSlices);
+				menu->addChild(createMenuItem("Recalculate slices", m->sliceEdited_ ? "discards edits" : "",
+					[=]() { m->requestSliceAnalysis(true, true); }, m->frames() <= 0));
+			}
 			{
 				ui::Slider* sGate = new ui::Slider;
 				sGate->quantity = new SGGateDurationQuantity(&m->gateDuration_);

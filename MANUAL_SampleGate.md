@@ -77,14 +77,36 @@ Supported WAV formats: 8/16/24/32-bit PCM and 32-bit float.
   bars are counted from the first clock edge the module receives. With no
   clock connected, **REC** records immediately as usual. The setting is stored
   in the patch.
-- The playback engine can run in two tempo modes: **Tape** (varispeed, pitch
-  follows the tempo) or **Drums (WSOLA)** (time-stretch, pitch is preserved by
-  resampling). The context menu selects the mode and the display shows the
-  active tag (for example `SYNC 4 BARS [WSOLA]`). **Tonal (phase vocoder)** is
-  present in the engine but disabled in the menu while it is still being
-  validated.
+- The playback engine can run in **Tape** (varispeed, pitch follows the tempo),
+  **Drums (WSOLA)** (time-stretch, pitch is preserved) or **Slice** (continuous
+  natural-rate audio with slice-driven onsets). The context menu selects the
+  mode and the display shows the active tag (for example `SYNC 4 BARS [WSOLA]`).
+  **Tonal (phase vocoder)** is present in the engine but disabled in the menu
+  while it is still being validated.
 - The bottom **TRANX** input is a CV-only transpose of ±1 V. It is summed to
   the final V/Oct output and never changes the playback speed of the sample.
+
+## Slice mode
+
+Choose **Time stretch → Slice** in the context menu. Slice keeps the audio
+continuous at its natural rate and uses editable slice markers as the onsets
+for the Melody/Harmony/Groove converter and the CV template capture. Pitch and
+Harmony voicing still come from the normal analyzer during playback.
+
+- Markers are detected automatically when a sample is loaded or recorded while
+  Slice is active.
+- **Slice sensitivity** (context-menu slider, shown in Slice mode) adjusts the
+  onset threshold and cooldown. Changes are debounced and re-detect only while
+  the markers have not been edited manually.
+- **Recalculate slices** explicitly replaces the markers, including manual
+  edits. The menu warns `discards edits` when manual changes exist.
+- In the audio window, **mouse wheel** zooms around the cursor and
+  **Shift+wheel** scrolls. Slice numbers appear when there is enough zoom.
+- **Drag** a marker to move it; **double-click** empty waveform space to add a
+  marker, or double-click a marker to delete it. Marker positions are normalized
+  to the whole sample, so zoom and START/END changes do not move them.
+- Sensitivity, markers and the manual-edit state are saved in the patch. An
+  intentionally edited set is not overwritten by automatic detection on reload.
 
 ## Gate/CV mode switch
 

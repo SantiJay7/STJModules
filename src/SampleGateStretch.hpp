@@ -16,6 +16,9 @@ public:
 		TAPE = 0,
 		WSOLA = 1,
 		PHASE_VOCODER = 2,
+		// Module-level slice engine. SGStretcher never renders this mode;
+		// SampleGate keeps the audio continuous while slices drive the CV.
+		SLICE = 3,
 	};
 
 	struct Source {
@@ -52,7 +55,7 @@ public:
 	bool render(float& outL, float& outR, float tempo, float pitch) {
 		outL = 0.f;
 		outR = 0.f;
-		if (mode_ == TAPE || finished_)
+		if (mode_ == TAPE || mode_ == SLICE || finished_)
 			return false;
 
 		pitch = clampF(pitch, 0.0625f, 16.f);
