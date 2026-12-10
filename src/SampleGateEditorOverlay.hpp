@@ -575,8 +575,11 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 			if (fabsf(p.x - x1) > 6.f)
 				continue;
 			for (int v = 0; v < ev.voices; v++) {
-				float dist = fabsf(p.y - pitchToY(ev.pitch[v]));
-				if (dist <= nearY && dist < edgeBest) {
+				float centerY = pitchToY(ev.pitch[v]);
+				float dist = fabsf(p.y - centerY);
+				// Only the upper half of the right edge resizes. The lower
+				// half keeps the normal cursor for comfortable note moves.
+				if (p.y <= centerY && dist <= nearY && dist < edgeBest) {
 					edgeBest = dist;
 					edgeNote = i;
 					edgeVoice = v;
@@ -1209,7 +1212,16 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 			float desired = snapPhase(xToPhase(p.x) - dragGrabPhase_);
 			applyGroupTime(groupTimeDelta(desired));
 		} else if (dragMode_ == 5) {
-			ev.velocity = clampF(dragStartValue_ + (dragStartPos_.y - p.y) / (gate_.size.y - 25.f), 0.f, 1.f);
+			float delta = (dragStartPos_.y - p.y) / (gate_.size.y - 25.f);
+			if (!dragSelection_.empty() && dragNote_ >= 0 && dragNote_ < (int)dragStartTemplate_.size()) {
+				for (int n = 0; n < m->templateNoteCount_ && n < (int)dragStartTemplate_.size(); n++) {
+					if (!dragEventMoving(n))
+						continue;
+					m->template_[n].velocity = clampF(dragStartTemplate_[n].velocity + delta, 0.f, 1.f);
+				}
+			} else {
+				ev.velocity = clampF(dragStartValue_ + delta, 0.f, 1.f);
+			}
 		}
 		setCursorKind(dragMode_ == 1 || dragMode_ == 5 ? 2 : 1);
 		e.consume(this);
