@@ -79,7 +79,7 @@ Supported WAV formats: 8/16/24/32-bit PCM and 32-bit float.
   in the patch.
 - The playback engine can run in **Tape** (varispeed, pitch follows the tempo),
   **Drums (WSOLA)** (time-stretch, pitch is preserved) or **Slice** (continuous
-  natural-rate audio with slice-driven onsets). The context menu selects the
+  clock-synced audio with slice-driven onsets). The context menu selects the
   mode and the display shows the active tag (for example `SYNC 4 BARS [WSOLA]`).
   **Tonal (phase vocoder)** is present in the engine but disabled in the menu
   while it is still being validated.
@@ -89,9 +89,11 @@ Supported WAV formats: 8/16/24/32-bit PCM and 32-bit float.
 ## Slice mode
 
 Choose **Time stretch → Slice** in the context menu. Slice keeps the audio
-continuous at its natural rate in Melody/Harmony and during live capture, using
-editable slice markers as the onsets for the converter and the CV template.
-Pitch and Harmony voicing still come from the normal analyzer during playback.
+continuous in Melody/Harmony and during live capture, using editable slice
+markers as the onsets for the converter and the CV template. With a clock, the
+continuous loop and the Groove event timing follow the selected sync length and
+tempo; without a clock they use the natural region duration. Pitch and Harmony
+voicing still come from the normal analyzer during playback.
 
 With **Slice + Groove**, finishing a **FREEZE** capture instead builds a
 staircase template directly from the markers in the START/END region. The frozen
@@ -101,9 +103,10 @@ template then sequences the audio itself:
 - An event's **horizontal position** determines when the slice plays; its
   **pitch** determines which slice is heard. Move horizontally to retime or
   reorder, vertically to select another slice, and Ctrl+drag to repeat slices.
-- The selected slice starts at its marker and plays at natural rate, never past
-  its original next marker. A shorter event cuts it; a longer event leaves
-  silence after the slice until the next event.
+- The selected slice starts at its marker and plays at its **natural pitch**,
+  never past its original next marker. Clock sync changes when events start,
+  not the pitch inside each slice. A shorter event cuts it; a longer event
+  leaves silence after the slice until the next event.
 - Only one slice plays at a time. With **LOOP** off, playback stops after one
   pass through the template. All the normal editor snap, group and undo tools
   remain available.

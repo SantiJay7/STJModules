@@ -699,7 +699,13 @@ struct SampleGate : Module {
 	double templateLengthSeconds() {
 		if (templateIndependent_)
 			return currentTemplateBarSeconds() * (double)std::max(1, templateBars_);
-		return regionSeconds();
+		double seconds = regionSeconds();
+		// Linked Slice playback follows the clock ratio just like Tape. The
+		// individual slices in Groove still play at their natural pitch; only
+		// the event timing speeds up or slows down.
+		if (stretchMode_ == SGStretcher::SLICE && syncRate_ > 0.001)
+			seconds /= (double)syncRate_;
+		return seconds;
 	}
 
 	void resetTemplateNoteStates() {
@@ -2286,10 +2292,9 @@ struct SampleGate : Module {
 				frac = clampF(frac, 0.f, 1.f);
 				outL = (samples_[i0 * 2] * (1.f - frac) + samples_[i1 * 2] * frac) * 5.f;
 				outR = (samples_[i0 * 2 + 1] * (1.f - frac) + samples_[i1 * 2 + 1] * frac) * 5.f;
-				// TRANX is a CV-only transpose. Slice plays continuous audio at
-				// its natural rate; Tape alone applies varispeed clock sync.
-				double rate = (double)wavSampleRate_ / args.sampleRate *
-					(double)(stretchMode_ == SGStretcher::SLICE ? 1.f : syncRate_);
+				// TRANX is a CV-only transpose: playback rate follows clock
+				// sync in Tape and Slice, never the transpose input.
+				double rate = (double)wavSampleRate_ / args.sampleRate * (double)syncRate_;
 				if (rate < 0.001) rate = 0.001;
 				if (rate > 64.0) rate = 64.0;
 				pos_ += rate;
@@ -4147,7 +4152,7 @@ struct SampleGateWidget : ModuleWidget {
 			else
 				left = "IGNORE";
 			std::string right = clockBpm > 0.f ? string::f("%.1f BPM", clockBpm) : "CLK --";
-			if (clockMode == 0 && m->stretchMode_ != SGStretcher::SLICE && clockBpm > 0.f && fabsf(clockSyncRatio - 1.f) > 0.005f)
+			if (clockMode == 0 && clockBpm > 0.f && fabsf(clockSyncRatio - 1.f) > 0.005f)
 				right += string::f("  %.2fx", clockSyncRatio);
 			if (clockMode == 0 && m->stretchMode_ != SGStretcher::TAPE && m->stretchMode_ != SGStretcher::SLICE)
 				left += (m->stretchMode_ == SGStretcher::WSOLA) ? " [WSOLA]" : " [PV]";
