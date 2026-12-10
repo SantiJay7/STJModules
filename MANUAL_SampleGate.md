@@ -259,7 +259,8 @@ velocity strip below:
   pitch, and Shift+mouse wheel scrolls bars.
 
 The context menu offers **Record one cycle**, **Clear template**, **Snap pitch
-to semitones** and **Snap note start** (Off, 1/32, 1/16, 1/8, 1/4, 1/2,
+to semitones** (also quantizes newly captured pitches) and **Snap note start**
+(Off, 1/32, 1/16, 1/8, 1/4, 1/2,
 1 bar). The editor's **SNAP** button mirrors the same setting. The frozen
 template and the snap settings are saved in the patch. When a
 patch with **FREEZE on** is reopened, its template is restored and frozen again;

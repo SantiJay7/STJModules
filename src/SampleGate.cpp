@@ -982,6 +982,15 @@ struct SampleGate : Module {
 		// Gates must never overlap the next onset. If the configured gate is
 		// longer than the note spacing, clamp it to the next note start so the
 		// playback re-triggers exactly where the live converter did.
+		// Apply the editor's semitone setting to the final settled pitches as
+		// well. Otherwise a captured C-20 cents appears below the C row even
+		// though pitch snapping is enabled for subsequent edits.
+		if (templateSnapSemitones_) {
+			for (int i = 0; i < templateNoteCount_; i++) {
+				for (int v = 0; v < template_[i].voices; v++)
+					template_[i].pitch[v] = std::round(template_[i].pitch[v] * 12.f) / 12.f;
+			}
+		}
 		for (int i = 0; i < templateNoteCount_; i++) {
 			float nextStart = (i + 1 < templateNoteCount_) ? template_[i + 1].start : 1.0f;
 			if (nextStart < template_[i].start)
@@ -3580,6 +3589,7 @@ struct SampleGateAudioArea : widget::Widget {
 		hCursor_ = glfwCreateStandardCursor(GLFW_HRESIZE_CURSOR);
 	}
 	~SampleGateAudioArea() {
+		setHoverCursor(false);
 		if (hCursor_)
 			glfwDestroyCursor(hCursor_);
 	}
@@ -3632,6 +3642,10 @@ struct SampleGateAudioArea : widget::Widget {
 		} else {
 			setHoverCursor(false);
 		}
+		// Rack only sends Leave to widgets that consume Hover. Without this,
+		// the resize cursor could remain latched after leaving the waveform.
+		if (module_ && module_->stretchMode_ == SGStretcher::SLICE)
+			e.consume(this);
 	}
 	void onLeave(const LeaveEvent& e) override {
 		if (module_)
@@ -3722,6 +3736,7 @@ struct SampleGateAudioArea : widget::Widget {
 		if (module_)
 			module_->sliceDrag_ = -1;
 		panning_ = false;
+		setHoverCursor(false);
 		e.consume(this);
 	}
 };
