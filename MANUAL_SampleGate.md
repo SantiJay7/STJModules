@@ -83,8 +83,9 @@ Supported WAV formats: 8/16/24/32-bit PCM and 32-bit float.
   mode and the display shows the active tag (for example `SYNC 4 BARS [WSOLA]`).
   **Tonal (phase vocoder)** is present in the engine but disabled in the menu
   while it is still being validated.
-- The bottom **TRANX** input is a CV-only transpose of ±1 V. It is summed to
+- The bottom **TRANX** input is a CV-only transpose of ±4 V. It is summed to
   the final V/Oct output and never changes the playback speed of the sample.
+  It follows the input continuously and returns to 0 V when disconnected.
 
 ## Slice mode
 
@@ -158,7 +159,8 @@ pitch is available at **V/OCT** and the activity/transient gate at **GATE**.
 - **S&H** is an input jack, not a knob. Its voltage is sampled on every onset
   accepted by **PROB** and added to the V/Oct output. The range of the effect
   is defined by the incoming signal, so it can be used for pitch jitter,
-  controlled randomization or external modulation.
+  controlled randomization or external modulation. The held offset is reset
+  to 0 V when the cable is disconnected, restoring the original pitch.
 - **PROB** sets the probability (0–100%) that a note or transient produces a
   gate. At 0% no gates are emitted; at 100% every event is passed. In **Groove**
   the same probability rolls the transient gate and the pitch jitter.

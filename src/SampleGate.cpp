@@ -2327,7 +2327,12 @@ struct SampleGate : Module {
 			resetConverter();
 		}
 
-		float tranx = clampF(inputs[V_OCT_INPUT].isConnected() ? inputs[V_OCT_INPUT].getVoltage() : 0.f, -1.f, 1.f);
+		// TRANX follows the input continuously and returns to zero when it is
+		// disconnected. S&H must also forget its held offset in that case, or
+		// the sequence would remain transposed after removing the cable.
+		float tranx = clampF(inputs[V_OCT_INPUT].isConnected() ? inputs[V_OCT_INPUT].getVoltage() : 0.f, -4.f, 4.f);
+		if (!inputs[SH_INPUT].isConnected())
+			shValue_ = 0.f;
 
 		if (!templateFrozen_) {
 		// The converter follows the sample playback while it is sounding,
