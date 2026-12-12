@@ -203,6 +203,7 @@ struct SampleGate : Module {
 		MODE_PARAM,
 		SH_PARAM,
 		PROB_PARAM,
+		REVERSE_PARAM,
 		NUM_PARAMS
 	};
 	enum InputIds {
@@ -266,6 +267,10 @@ struct SampleGate : Module {
 	double pos_ = 0.0;
 	bool playing_ = false;
 	bool recording_ = false;
+	// Playback direction, mirrored from REVERSE_PARAM each block. In reverse
+	// the playhead travels from END to START; loopPhase() still advances from
+	// 0 to 1 so templates and captured notes keep their musical time.
+	bool reverse_ = false;
 	float pitchVoct_ = 0.f;
 
 	// Smoothed pitch history.
@@ -462,6 +467,7 @@ struct SampleGate : Module {
 	int stretchLastE_ = -1;
 	bool stretchLastLoop_ = false;
 	float stretchLastR_ = 0.f;
+	bool stretchLastReverse_ = false;
 
 	// Gate/CV converter output gate length. 0 = envelope follow, >0 = fixed
 	// trigger/gate duration in seconds.
@@ -485,6 +491,7 @@ struct SampleGate : Module {
 		configSwitch(FREEZE_PARAM, 0.f, 1.f, 0.f, "Freeze", {"Off", "On"});
 		configSwitch(MODE_PARAM, 0.f, 2.f, 0.f, "Gate/CV mode", {"Melody", "Harmony", "Groove"});
 		configParam(PROB_PARAM, 0.f, 1.f, 1.f, "Gate probability", "%", 0.f, 100.f);
+		configSwitch(REVERSE_PARAM, 0.f, 1.f, 0.f, "Reverse playback", {"Off", "On"});
 
 		configInput(SH_INPUT, "Sample & hold");
 
@@ -810,14 +817,14 @@ struct SampleGate : Module {
 			slicePlayEvent_ = current;
 			return true;
 		}
-		if (current != slicePlayEvent_ || wrapped) {
-			pos_ = (double)sliceStarts_[slice] * (double)(frames() - 1);
-			slicePlayEvent_ = current;
-		}
 		double sliceStart = (double)sliceStarts_[slice] * (double)(frames() - 1);
 		double sliceEnd = slice + 1 < (int)sliceStarts_.size()
 			? (double)sliceStarts_[slice + 1] * (double)(frames() - 1)
 			: (double)frames();
+		if (current != slicePlayEvent_ || wrapped) {
+			pos_ = reverse_ ? sliceEnd - 1.0 : sliceStart;
+			slicePlayEvent_ = current;
+		}
 		if (pos_ < sliceStart || pos_ >= sliceEnd)
 			return true;
 		int i0 = clamp((int)std::floor(pos_), 0, frames() - 1);
@@ -825,7 +832,8 @@ struct SampleGate : Module {
 		float frac = clampF((float)(pos_ - std::floor(pos_)), 0.f, 1.f);
 		outL = (samples_[i0 * 2] * (1.f - frac) + samples_[i1 * 2] * frac) * 5.f;
 		outR = (samples_[i0 * 2 + 1] * (1.f - frac) + samples_[i1 * 2 + 1] * frac) * 5.f;
-		pos_ += (double)wavSampleRate_ * (double)dt;
+		double rate = (double)wavSampleRate_ * (double)dt;
+		pos_ += reverse_ ? -rate : rate;
 		return true;
 	}
 
@@ -844,20 +852,26 @@ struct SampleGate : Module {
 		double span = (double)(e - s);
 		if (span <= 0.0)
 			return 0.0;
-		return clampF((pos - (double)s) / span, 0.0, 1.0);
+		// Reverse playback runs from END to START, but the template timeline
+		// must still advance forwards: its first event belongs at time zero.
+		double elapsed = reverse_ ? ((double)(e - 1) - pos) : (pos - (double)s);
+		return clampF(elapsed / span, 0.0, 1.0);
 	}
 
-	void closeRecordNote(double pos) {
+	void closeRecordNoteAtPhase(double phase) {
 		if (recordOpenNote_ < 0)
 			return;
 		NoteEvent& ev = recordNotes_[recordOpenNote_];
 		// Do not re-read the pitch here: at the next onset the estimator is
 		// already transitioning. The settle updates in process() keep the last
 		// good estimate of this note.
-		ev.duration = std::max(0.f, (float)(loopPhase(pos) - (double)ev.start));
+		ev.duration = std::max(0.f, (float)(phase - (double)ev.start));
 		if (ev.gateEnd <= 0.f)
 			ev.gateEnd = ev.start + ev.duration;
 		recordOpenNote_ = -1;
+	}
+	void closeRecordNote(double pos) {
+		closeRecordNoteAtPhase(loopPhase(pos));
 	}
 
 	// Copy the pitches heard by the live converter into one template event.
@@ -969,7 +983,7 @@ struct SampleGate : Module {
 			buildGrooveSliceTemplate();
 			return;
 		}
-		closeRecordNote((double)endFrameClamped());
+		closeRecordNoteAtPhase(1.0);
 		templateCycleActive_ = false;
 		recordOpenNote_ = -1;
 		// Drop ghost micro-notes from detector noise. The threshold is in
@@ -1014,11 +1028,12 @@ struct SampleGate : Module {
 		templatePrevGate_ = false;
 	}
 
-	// Called when playback reaches END. With FREEZE off it publishes the
+	// Called when playback reaches the end of the current direction (END in
+	// forward playback, START in reverse). With FREEZE off it publishes the
 	// cycle that just ended and starts a new one. With FREEZE armed it waits
-	// for the next START to begin the capture, then freezes at the following
-	// END so the whole cycle is always recorded, regardless of when the
-	// button was pressed.
+	// for the next cycle boundary to begin the capture, then freezes at the
+	// following boundary so the whole cycle is always recorded, regardless of
+	// when the button was pressed.
 	void handleLoopWrap(bool willLoop) {
 		if (stretchMode_ == SGStretcher::SLICE)
 			sliceLastIndex_ = -1;
@@ -1277,7 +1292,8 @@ struct SampleGate : Module {
 			return;
 		}
 		playing_ = true;
-		pos_ = (double)startFrame();
+		int e = endFrameClamped();
+		pos_ = paramOn(REVERSE_PARAM) ? (double)(e - 1) : (double)startFrame();
 		syncRate_ = clockSyncRatio();
 		setParam(PLAY_PARAM, 1.f);
 		stretchNeedsReset_ = true;
@@ -1291,14 +1307,16 @@ struct SampleGate : Module {
 	void stopPlayback() {
 		std::lock_guard<std::recursive_mutex> lock(mutex_);
 		playing_ = false;
-		pos_ = (double)startFrame();
+		int e = endFrameClamped();
+		pos_ = paramOn(REVERSE_PARAM) ? (double)(e - 1) : (double)startFrame();
 		stretchNeedsReset_ = true;
 	}
 	void retrigger() {
 		std::lock_guard<std::recursive_mutex> lock(mutex_);
 		if (recording_ || samples_.empty()) return;
 		playing_ = true;
-		pos_ = (double)startFrame();
+		int e = endFrameClamped();
+		pos_ = paramOn(REVERSE_PARAM) ? (double)(e - 1) : (double)startFrame();
 		syncRate_ = clockSyncRatio();
 		setParam(PLAY_PARAM, 1.f);
 		stretchNeedsReset_ = true;
@@ -1349,8 +1367,9 @@ struct SampleGate : Module {
 		int e = auditionFrameEnd();
 		// A new range starts at its beginning; dragging an edge while playing
 		// only restarts if the current position has fallen outside the slice.
+		double begin = reverse_ ? (double)(e - 1) : (double)s;
 		if (!playing_ || restart || pos_ < (double)s || pos_ >= (double)e)
-			pos_ = (double)s;
+			pos_ = begin;
 		if (rangeChanged)
 			stretchNeedsReset_ = true;
 		resetTemplateNoteStates();
@@ -1361,8 +1380,10 @@ struct SampleGate : Module {
 			return;
 		auditionActive_ = false;
 		stretchNeedsReset_ = true;
-		if (!playing_)
-			pos_ = (double)startFrame();
+		if (!playing_) {
+			int e = endFrameClamped();
+			pos_ = reverse_ ? (double)(e - 1) : (double)startFrame();
+		}
 		resetTemplateNoteStates();
 	}
 
@@ -2007,6 +2028,23 @@ struct SampleGate : Module {
 				setParam(REC_PARAM, 0.f);
 		}
 
+		// Reverse is a playback direction, not a destructive edit. Changing it
+		// while running restarts the loop from the new beginning so both the
+		// direct paths and the stretcher start cleanly.
+		bool reverseParam = paramOn(REVERSE_PARAM);
+		if (reverseParam != reverse_) {
+			reverse_ = reverseParam;
+			stretchNeedsReset_ = true;
+			sliceLastIndex_ = -1;
+			slicePlayEvent_ = -1;
+			if (playing_ && !samples_.empty()) {
+				int rs = auditionActive_ ? auditionFrameStart() : startFrame();
+				int re = auditionActive_ ? auditionFrameEnd() : endFrameClamped();
+				pos_ = reverse_ ? (double)(re - 1) : (double)rs;
+				resetTemplateNoteStates();
+			}
+		}
+
 		// Normalize one-channel patches: a single connected input is copied to
 		// both channels so stereo recordings and the analyzer stay centered.
 		bool leftConnected = inputs[AUDIO_L_INPUT].isConnected();
@@ -2168,7 +2206,8 @@ struct SampleGate : Module {
 		}
 		// Reset/gate inputs.
 		if (inputs[RESET_INPUT].isConnected() && resetTrig_.process(rescale(inputs[RESET_INPUT].getVoltage(), 0.1f, 1.f, 0.f, 1.f))) {
-			pos_ = (double)startFrame();
+			int e = endFrameClamped();
+			pos_ = reverse_ ? (double)(e - 1) : (double)startFrame();
 			clockBarPulse_ = 0;
 		}
 		if (clockEdge && clockMode_ == 1) {
@@ -2245,7 +2284,9 @@ struct SampleGate : Module {
 				// TRANX is a CV-only transpose: it never varispeeds the audio.
 				float pitch = 1.f;
 				float rateRatio = (float)(wavSampleRate_ / args.sampleRate);
-				if (stretchNeedsReset_ || stretchLastMode_ != stretchMode_ || stretchLastS_ != s || stretchLastE_ != e || stretchLastLoop_ != doLoop || stretchLastR_ != rateRatio) {
+				if (pos_ < (double)s || pos_ >= (double)e)
+					pos_ = reverse_ ? (double)(e - 1) : (double)s;
+				if (stretchNeedsReset_ || stretchLastMode_ != stretchMode_ || stretchLastS_ != s || stretchLastE_ != e || stretchLastLoop_ != doLoop || stretchLastR_ != rateRatio || stretchLastReverse_ != reverse_) {
 					SGStretcher::Source src;
 					src.data = samples_.data();
 					src.frames = f;
@@ -2253,23 +2294,28 @@ struct SampleGate : Module {
 					src.end = e;
 					src.rateRatio = rateRatio;
 					src.loop = doLoop;
-					stretcher_.reset((SGStretcher::Mode)stretchMode_, src, pos_);
+					src.reverse = reverse_;
+					// The stretcher always advances its internal timeline from
+					// START to END. In reverse, the visible playhead starts at
+					// END, so hand it the mirrored start coordinate.
+					double timelineStart = reverse_ ? (double)(s + e - 1) - pos_ : pos_;
+					stretcher_.reset((SGStretcher::Mode)stretchMode_, src, timelineStart);
 					stretchLastMode_ = stretchMode_;
 					stretchLastS_ = s;
 					stretchLastE_ = e;
 					stretchLastLoop_ = doLoop;
 					stretchLastR_ = rateRatio;
+					stretchLastReverse_ = reverse_;
 					stretchNeedsReset_ = false;
 				}
-				if (pos_ < (double)s || pos_ >= (double)e)
-					pos_ = (double)s;
 				float sl = 0.f, sr = 0.f;
 				double prevPos = pos_;
 				if (stretcher_.render(sl, sr, syncRate_, pitch)) {
 					outL = sl * 5.f;
 					outR = sr * 5.f;
 					pos_ = stretcher_.position();
-					if (pos_ < prevPos)
+					bool wrapped = reverse_ ? (pos_ > prevPos) : (pos_ < prevPos);
+					if (wrapped)
 						handleLoopWrap(true);
 				} else {
 					playing_ = false;
@@ -2279,7 +2325,7 @@ struct SampleGate : Module {
 				}
 			} else if (f > 0) {
 				if (pos_ < (double)s || pos_ >= (double)e)
-					pos_ = (double)s;
+					pos_ = reverse_ ? (double)(e - 1) : (double)s;
 				int i0 = (int)pos_;
 				if (i0 < 0) i0 = 0;
 				if (i0 >= f) i0 = f - 1;
@@ -2297,17 +2343,36 @@ struct SampleGate : Module {
 				double rate = (double)wavSampleRate_ / args.sampleRate * (double)syncRate_;
 				if (rate < 0.001) rate = 0.001;
 				if (rate > 64.0) rate = 64.0;
-				pos_ += rate;
-				if (pos_ >= (double)e) {
-					handleLoopWrap(doLoop);
-					if (doLoop) {
-						double span = (double)(e - s);
-						if (span < 1.0) span = 1.0;
-						pos_ = (double)s + std::fmod(pos_ - (double)s, span);
-					} else {
-						playing_ = false;
-						pos_ = (double)s;
-						setParam(PLAY_PARAM, 0.f);
+				if (!reverse_) {
+					pos_ += rate;
+					if (pos_ >= (double)e) {
+						handleLoopWrap(doLoop);
+						if (doLoop) {
+							double span = (double)(e - s);
+							if (span < 1.0) span = 1.0;
+							pos_ = (double)s + std::fmod(pos_ - (double)s, span);
+						} else {
+							playing_ = false;
+							pos_ = (double)s;
+							setParam(PLAY_PARAM, 0.f);
+						}
+					}
+				} else {
+					pos_ -= rate;
+					if (pos_ < (double)s) {
+						handleLoopWrap(doLoop);
+						if (doLoop) {
+							double span = (double)(e - s);
+							if (span < 1.0) span = 1.0;
+							// Wrapping backwards continues at END - overshoot.
+							pos_ += span;
+							while (pos_ < (double)s)
+								pos_ += span;
+						} else {
+							playing_ = false;
+							pos_ = (double)s;
+							setParam(PLAY_PARAM, 0.f);
+						}
 					}
 				}
 			}
@@ -3583,6 +3648,24 @@ struct SampleGateNormalizeArea : widget::OpaqueWidget {
 	}
 };
 
+// Invisible clickable area for the Reverse checkbox next to Normalize.
+struct SampleGateReverseArea : widget::OpaqueWidget {
+	SampleGate* module_ = NULL;
+	explicit SampleGateReverseArea(SampleGate* module) : module_(module) {}
+
+	void onButton(const ButtonEvent& e) override {
+		if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_PRESS) {
+			if (module_) {
+				bool on = module_->paramOn(SampleGate::REVERSE_PARAM);
+				module_->setParam(SampleGate::REVERSE_PARAM, on ? 0.f : 1.f);
+			}
+			e.consume(this);
+			return;
+		}
+		OpaqueWidget::onButton(e);
+	}
+};
+
 // Audio-window interaction for Slice markers and waveform zoom. This is a
 // plain Widget (not OpaqueWidget) so clicks outside Slice still fall through
 // to ModuleWidget and can move the module normally.
@@ -3814,6 +3897,11 @@ struct SampleGateWidget : ModuleWidget {
 		normalizeArea->box = normalizeCheckHit();
 		addChild(normalizeArea);
 
+		// Reverse playback checkbox, immediately to the right of Normalize.
+		SampleGateReverseArea* reverseArea = new SampleGateReverseArea(module);
+		reverseArea->box = reverseCheckHit();
+		addChild(reverseArea);
+
 		// CV template editor overlay (shown when FREEZE is on).
 		editor_ = new SampleGateEditor(module);
 		editor_->onEdit = [this]() { openPianoRoll(); };
@@ -3830,7 +3918,14 @@ struct SampleGateWidget : ModuleWidget {
 		return Rect(Vec(19.f, 131.f), Vec(8.f, 8.f));
 	}
 	Rect normalizeCheckHit() const {
-		return Rect(Vec(15.f, 126.f), Vec(100.f, 16.f));
+		return Rect(Vec(15.f, 126.f), Vec(69.f, 16.f));
+	}
+	// Reverse checkbox and its clickable label, directly after Normalize.
+	Rect reverseCheckBox() const {
+		return Rect(Vec(98.f, 131.f), Vec(8.f, 8.f));
+	}
+	Rect reverseCheckHit() const {
+		return Rect(Vec(90.f, 126.f), Vec(48.f, 16.f));
 	}
 
 	void draw(const DrawArgs& args) override {
@@ -3929,6 +4024,7 @@ struct SampleGateWidget : ModuleWidget {
 		bool sampleOk = false, recording = false, playing = false;
 		bool clockConnected = false, clockActive = false;
 		bool normalizeOn = false, qPending = false, qRecording = false;
+		bool reverseOn = false;
 		bool sliceMode = false, slicePending = false;
 		std::vector<float> slices;
 		int sliceHover = -1, sliceDrag = -1;
@@ -3965,6 +4061,7 @@ struct SampleGateWidget : ModuleWidget {
 			clockConnected = m->inputs[SampleGate::CLOCK_INPUT].isConnected();
 			clockActive = m->clockActive_;
 			normalizeOn = m->normalizeAudio_;
+			reverseOn = m->paramOn(SampleGate::REVERSE_PARAM);
 			qPending = m->recordWaitBar_;
 			qRecording = recording && m->recordQuantized_;
 			qPulseCount = m->recordPulseCount_;
@@ -4126,6 +4223,26 @@ struct SampleGateWidget : ModuleWidget {
 			nvgStroke(vg);
 		}
 		textLeft(nc.pos.x + 12.f, nc.pos.y + nc.size.y * 0.5f, "Normalize audio", normalizeOn ? light : dim, 6.5f);
+
+		// Reverse playback checkbox, to the right of Normalize.
+		Rect rc = reverseCheckBox();
+		nvgBeginPath(vg);
+		nvgRoundedRect(vg, rc.pos.x, rc.pos.y, rc.size.x, rc.size.y, 1.5f);
+		nvgFillColor(vg, reverseOn ? nvgRGBA(0x46, 0xc8, 0xd9, 0x40) : nvgRGBA(0xff, 0xff, 0xff, 0x08));
+		nvgFill(vg);
+		nvgStrokeColor(vg, reverseOn ? cyan : nvgRGB(0x5a, 0x5a, 0x6e));
+		nvgStrokeWidth(vg, 1.f);
+		nvgStroke(vg);
+		if (reverseOn) {
+			nvgBeginPath(vg);
+			nvgMoveTo(vg, rc.pos.x + 1.8f, rc.pos.y + 4.2f);
+			nvgLineTo(vg, rc.pos.x + 3.6f, rc.pos.y + 6.2f);
+			nvgLineTo(vg, rc.pos.x + 6.4f, rc.pos.y + 1.8f);
+			nvgStrokeColor(vg, cyan);
+			nvgStrokeWidth(vg, 1.4f);
+			nvgStroke(vg);
+		}
+		textLeft(rc.pos.x + 12.f, rc.pos.y + rc.size.y * 0.5f, "Reverse", reverseOn ? light : dim, 6.5f);
 		if (qPending) {
 			textRight(dx + dw - 8.f, waveBottom - 7.f, "Q-REC: next bar", gold, 6.5f);
 		} else if (qRecording) {
@@ -4486,6 +4603,9 @@ struct SampleGateWidget : ModuleWidget {
 				menu->addChild(createCheckMenuItem("Tonal (phase vocoder)", "",
 					[=]() { return m->stretchMode_ == SGStretcher::PHASE_VOCODER; }, [=]() { applyStretchMode(SGStretcher::PHASE_VOCODER); }, true, false));
 			}));
+			menu->addChild(createCheckMenuItem("Reverse playback", "END to START",
+				[=]() { return m->paramOn(SampleGate::REVERSE_PARAM); },
+				[=]() { m->setParam(SampleGate::REVERSE_PARAM, m->paramOn(SampleGate::REVERSE_PARAM) ? 0.f : 1.f); }));
 			if (m->stretchMode_ == SGStretcher::SLICE) {
 				ui::Slider* sSlices = new ui::Slider;
 				sSlices->quantity = new SGSliceSensitivityQuantity(m);

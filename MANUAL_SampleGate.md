@@ -16,6 +16,11 @@ and derive a V/Oct pitch CV and a Gate from the audio.
   immediately, and every new recording or loaded WAV is normalized too. Both
   channels share one gain, so the stereo balance is preserved. Silent samples
   are left untouched. The setting is stored in the patch.
+- **Reverse** is the checkbox immediately to the right of **Normalize audio**.
+  When enabled, the playback head travels from **END** to **START** and the
+  region is heard backwards. It works in Tape, Drums (WSOLA) and Slice, follows
+  clock sync, and is stored in the patch. RESET returns the head to the
+  direction's beginning (END when reverse is on).
 - By default, recorded samples are kept only for the current session. Enable
   **Save recording with patch** in the context menu to export each REC capture
   as a standard stereo **24-bit WAV** and store its path in the patch. The first
@@ -39,7 +44,8 @@ Supported WAV formats: 8/16/24/32-bit PCM and 32-bit float.
 - The display shows the filename, the waveform, the **START** and **END**
   marker lines, and the playback head.
 - **START / END** move the playback region. Playback starts at the yellow
-  line and stops or wraps at the orange line.
+  line and stops or wraps at the orange line; with **Reverse** on, it starts at
+  END and travels back to START.
 - **REC / PLAY / LOOP / FREEZE** are toggles and light up while active.
 - **PLAY** starts playback. It plays the region once, or loops it while
   **LOOP** is on.
@@ -54,7 +60,8 @@ Supported WAV formats: 8/16/24/32-bit PCM and 32-bit float.
 - **REC** is mutually exclusive with **PLAY** so the recorder cannot pick up
   its own output.
 - The inputs under **REC / PLAY / LOOP** toggle the same states on a rising
-  edge. The top **RESET** input returns the playback head to START, and the
+  edge. The top **RESET** input returns the playback head to the start of the
+  current direction (START normally, END with **Reverse** on), and the
   bottom **GATE** input retriggers playback.
 - **CLOCK** measures the incoming tempo and, in Tempo sync mode, changes the
   playback speed so the selected region lasts the chosen number of beats
@@ -107,7 +114,9 @@ template then sequences the audio itself:
 - The selected slice starts at its marker and plays at its **natural pitch**,
   never past its original next marker. Clock sync changes when events start,
   not the pitch inside each slice. A shorter event cuts it; a longer event
-  leaves silence after the slice until the next event.
+  leaves silence after the slice until the next event. With **Reverse** on, the
+  selected slice is read backwards from its end to its marker; the template
+  still decides the event order.
 - Only one slice plays at a time. With **LOOP** off, playback stops after one
   pass through the template. All the normal editor snap, group and undo tools
   remain available.

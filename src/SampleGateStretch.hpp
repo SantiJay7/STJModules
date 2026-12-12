@@ -28,6 +28,10 @@ public:
 		int end = 0;
 		float rateRatio = 1.f; // source frames per output sample
 		bool loop = false;
+		// The timeline still advances from start to end; every source read is
+		// mirrored inside the region, so the same WSOLA machinery plays the
+		// region backwards without allocating a reversed copy of the sample.
+		bool reverse = false;
 	};
 
 	void reset(Mode mode, const Source& src, double startFrame) {
@@ -118,7 +122,13 @@ public:
 	double position() const {
 		if (src_.end <= src_.start)
 			return (double)src_.start;
-		return wrapPos(ta_);
+		double p = wrapPos(ta_);
+		if (src_.reverse) {
+			p = (double)(src_.start + src_.end - 1) - p;
+			if (p < (double)src_.start) p = (double)src_.start;
+			if (p >= (double)src_.end) p = (double)(src_.end - 1);
+		}
+		return p;
 	}
 
 	bool finished() const { return finished_; }
@@ -275,7 +285,14 @@ private:
 	float readSrc(double p, int ch) const {
 		if (!src_.data || src_.frames <= 0 || src_.end <= src_.start)
 			return 0.f;
-		if (src_.loop) {
+		if (src_.reverse) {
+			p = (double)(src_.start + src_.end - 1) - p;
+			if (src_.loop) {
+				p = wrapPos(p);
+			} else if (p < (double)src_.start || p >= (double)src_.end) {
+				return 0.f;
+			}
+		} else if (src_.loop) {
 			p = wrapPos(p);
 		} else if (p < (double)src_.start || p >= (double)src_.end) {
 			return 0.f;
