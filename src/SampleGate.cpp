@@ -895,6 +895,41 @@ struct SampleGate : Module {
 			ev.pitch[v] = 0.f;
 	}
 
+	// Envelope gates are not a fixed length: store the moment the live gate
+	// really closed. Without this the template would stay open until the next
+	// note and FREEZE playback would sound legato where the live converter
+	// released each note.
+	void recordEnvelopeGateEnd(double pos) {
+		if (recordOpenNote_ < 0)
+			return;
+		NoteEvent& ev = recordNotes_[recordOpenNote_];
+		if (ev.gateEnd > 0.f)
+			return;
+		double phase = loopPhase(pos);
+		if (phase > (double)ev.start + 1e-6)
+			ev.gateEnd = clampF((float)phase, 0.f, 1.f);
+	}
+
+	// The live converter inserts a short gate-low gap on a legato onset so an
+	// ADSR retriggers even when the envelope never reached zero. Put the end of
+	// the previous template gate just before the new onset so frozen playback
+	// has the same re-articulation edge. The gap is 5 ms of real time, like
+	// retrigGap_ below.
+	void recordEnvelopeRetrigger(double pos) {
+		if (recordOpenNote_ < 0)
+			return;
+		NoteEvent& ev = recordNotes_[recordOpenNote_];
+		if (ev.gateEnd > 0.f)
+			return;
+		double phase = loopPhase(pos);
+		double loopSec = regionSeconds();
+		if (loopSec > 0.0)
+			phase -= 0.005 / loopSec;
+		if (phase <= (double)ev.start + 1e-6)
+			phase = loopPhase(pos);
+		ev.gateEnd = clampF((float)phase, 0.f, 1.f);
+	}
+
 	void recordTemplateOnset(double pos, float pitch) {
 		if (!templateCycleActive_)
 			return;
@@ -907,13 +942,18 @@ struct SampleGate : Module {
 		ev.duration = 0.f;
 		ev.velocity = velocity_;
 		captureEventPitches(ev, pitch);
-		// The gate length follows the configured gate duration, converted to
-		// a fraction of the loop. Envelope mode (<=0) closes at the next onset.
+		// Melody Envelope follows the live level, so its gate end is stored
+		// when the gate closes. The other modes always emit a pulse: Harmony
+		// and Groove use the 12 ms default even when the menu shows Envelope.
+		int recMode = clamp((int)std::lround(params[MODE_PARAM].getValue()), 0, 2);
+		bool envelope = recMode == 0 && gateDuration_ <= 0.f;
 		double loopSec = regionSeconds();
-		if (gateDuration_ > 0.f && loopSec > 0.0)
-			ev.gateEnd = ev.start + (float)(gateDuration_ / loopSec);
-		else
+		if (!envelope && loopSec > 0.0) {
+			float gateSec = gateDuration_ > 0.f ? gateDuration_ : 0.012f;
+			ev.gateEnd = clampF(ev.start + (float)(gateSec / loopSec), 0.f, 1.f);
+		} else {
 			ev.gateEnd = 0.f;
+		}
 		recordOpenNote_ = recordNoteCount_ - 1;
 		recordNoteAge_ = 0.f;
 	}
@@ -2595,12 +2635,14 @@ struct SampleGate : Module {
 						gateOpen_ = false;
 						gateBlocked_ = false;
 						gateHold_ = 0.f;
+						recordEnvelopeGateEnd(pos_);
 					} else {
 						gateHold_ -= dt;
 						if (gateHold_ <= 0.f) {
 							gateOpen_ = false;
 							gateBlocked_ = false;
 							gateHold_ = 0.f;
+							recordEnvelopeGateEnd(pos_);
 						}
 					}
 				} else if (active && !gateBlocked_) {
@@ -2622,6 +2664,7 @@ struct SampleGate : Module {
 					// Re-articulation while the gate is open (new onset or a
 					// legato pitch change). The live gate re-triggers here.
 					noteStart = true;
+					recordEnvelopeRetrigger(pos_);
 					retrigGap_ = 0.005f;
 				}
 				if (retrigGap_ > 0.f) {
@@ -2674,8 +2717,12 @@ struct SampleGate : Module {
 						if (stableChordCount_ > 0 || chordCount_ > 0)
 							captureEventPitches(ev, pitchTarget_);
 					} else if (pitchHistCount_ > 0) {
+						// Store the pitch the live V/OCT output is actually
+						// playing, including the Melody deadband. Reading the
+						// raw estimator here could commit a pitch the module
+						// never sent and make FREEZE differ from live.
 						ev.voices = 1;
-						ev.pitch[0] = pitchEst();
+						ev.pitch[0] = pitchTarget_;
 					}
 				}
 			}

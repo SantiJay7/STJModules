@@ -190,9 +190,11 @@ Harmony, stored in the template and editable in the editor's gate lane.
 
 While **PLAY** runs with **FREEZE off**, the converter records one full
 START→END cycle as a **CV template**: a list of note/chord events with their
-real start time, duration and pitch, plus a gate whose length follows the
-configured **Gate duration**. In **Harmony**, each event stores the complete
-detected chord (up to four voices), not just its main note.
+real start time, duration and pitch, plus a gate. With a fixed **Gate
+duration**, the gate length follows that setting; with **Envelope (Melody)**,
+the template stores the moment the live envelope gate actually closed,
+including the short retrigger gaps on legato notes. In **Harmony**, each event
+stores the complete settled chord (up to four voices), not just its main note.
 
 Pressing **FREEZE** *arms* the capture instead of freezing the cycle that is
 already in progress. The display shows **ARMED / Waiting for START**; at the
