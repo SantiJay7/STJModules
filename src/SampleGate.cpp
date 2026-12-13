@@ -453,6 +453,10 @@ struct SampleGate : Module {
 	bool recordQuantized_ = false;
 	int recordPulseCount_ = 0;
 	int recordPulseTarget_ = 0;
+	// A RESET that lands while the clock is already high is itself the
+	// downbeat (Clocked holds its outputs high at time 1). A rising edge in
+	// that same sample belongs to the same downbeat and is not a pulse.
+	bool recordSkipEdge_ = false;
 	// Clock pulses within the current bar. 0 means the next edge is time 1.
 	int clockBarPulse_ = 0;
 
@@ -1162,10 +1166,19 @@ struct SampleGate : Module {
 		resetPitchTracking();
 		resetConverter();
 	}
+	void beginQuantizedRecording(float sampleRate) {
+		std::lock_guard<std::recursive_mutex> lock(mutex_);
+		startRecording(sampleRate);
+		recordWaitBar_ = false;
+		recordQuantized_ = true;
+		recordPulseCount_ = 0;
+		recordPulseTarget_ = std::max(1, clockSyncBeats_) * std::max(1, clockPpqn_);
+	}
 	void stopRecording() {
 		std::lock_guard<std::recursive_mutex> lock(mutex_);
 		recordWaitBar_ = false;
 		recordQuantized_ = false;
+		recordSkipEdge_ = false;
 		if (!recording_) return;
 		recording_ = false;
 		int f = (int)(samples_.size() / 2);
@@ -1664,6 +1677,7 @@ struct SampleGate : Module {
 				resetConverter();
 				recordWaitBar_ = false;
 				recordQuantized_ = false;
+				recordSkipEdge_ = false;
 				if (normalizeAudio_)
 					normalizeSample();
 				if (stretchMode_ == SGStretcher::SLICE)
@@ -1708,6 +1722,7 @@ struct SampleGate : Module {
 		recording_ = false;
 		recordWaitBar_ = false;
 		recordQuantized_ = false;
+		recordSkipEdge_ = false;
 		setParam(REC_PARAM, 0.f);
 		setParam(PLAY_PARAM, 0.f);
 		setParam(LOOP_PARAM, 0.f);
@@ -2176,6 +2191,29 @@ struct SampleGate : Module {
 		// Clock: measure the tempo. In tempo-sync mode the clock never
 		// restarts playback; the transport buttons and RESET do that.
 		bool clockConnected = inputs[CLOCK_INPUT].isConnected();
+		// RESET is time 1. Handle it before the clock edge so a coincident
+		// pulse is counted as the first pulse of the new bar, not the last
+		// pulse of the previous one.
+		bool resetClockHigh = false;
+		if (inputs[RESET_INPUT].isConnected() && resetTrig_.process(rescale(inputs[RESET_INPUT].getVoltage(), 0.1f, 1.f, 0.f, 1.f))) {
+			int e = endFrameClamped();
+			pos_ = reverse_ ? (double)(e - 1) : (double)startFrame();
+			clockBarPulse_ = 0;
+			// RESET is also the sequencer's time-1 input: return the template
+			// to its first event so Groove realigns with the clock instead of
+			// continuing wherever its free-running phase happened to be.
+			templatePhase_ = 0.0;
+			templatePrevGate_ = false;
+			resetTemplateNoteStates();
+			// Clocked and similar clocks hold the output high at time 1, so
+			// the downbeat has no rising edge. When Q-REC is armed, start on
+			// RESET itself; the next rising edge is beat 2.
+			resetClockHigh = clockConnected && inputs[CLOCK_INPUT].getVoltage() > 1.f;
+			if (recordWaitBar_ && resetClockHigh) {
+				beginQuantizedRecording(args.sampleRate);
+				recordSkipEdge_ = true;
+			}
+		}
 		// Clocks that reset high (Impromptu Clocked and others) hold the
 		// output high while stopped, so the first pulse has no rising edge.
 		// When the PLAY input starts playback while the clock is already high,
@@ -2242,39 +2280,33 @@ struct SampleGate : Module {
 		// Bar tracking and quantized recording. The edge that starts a capture
 		// is the downbeat itself and is not counted; after clockSyncBeats_
 		// beats the next clock edge closes the recording, so the sample is
-		// exactly the selected length. RESET marks the next edge as time 1.
+		// exactly the selected length.
+		int pulsesPerBar = std::max(1, clockPpqn_ * 4);
 		if (clockEdge) {
-			int pulsesPerBar = std::max(1, clockPpqn_ * 4);
 			bool barStart = (clockBarPulse_ == 0);
 			clockBarPulse_ = (clockBarPulse_ + 1) % pulsesPerBar;
 			if (recordWaitBar_) {
-				if (barStart) {
-					startRecording(args.sampleRate);
-					recordWaitBar_ = false;
-					recordQuantized_ = true;
-					recordPulseCount_ = 0;
-					recordPulseTarget_ = std::max(1, clockSyncBeats_) * std::max(1, clockPpqn_);
-				}
+				if (barStart)
+					beginQuantizedRecording(args.sampleRate);
 			} else if (recording_ && recordQuantized_) {
-				recordPulseCount_++;
-				if (recordPulseCount_ >= recordPulseTarget_) {
-					setParam(REC_PARAM, 0.f);
-					stopRecording();
+				if (recordSkipEdge_) {
+					// Rising edge in the same sample as the RESET that started
+					// the capture: it is the downbeat, not a counted pulse.
+					recordSkipEdge_ = false;
+				} else {
+					recordPulseCount_++;
+					if (recordPulseCount_ >= recordPulseTarget_) {
+						setParam(REC_PARAM, 0.f);
+						stopRecording();
+					}
 				}
 			}
 		}
-		// Reset/gate inputs.
-		if (inputs[RESET_INPUT].isConnected() && resetTrig_.process(rescale(inputs[RESET_INPUT].getVoltage(), 0.1f, 1.f, 0.f, 1.f))) {
-			int e = endFrameClamped();
-			pos_ = reverse_ ? (double)(e - 1) : (double)startFrame();
-			clockBarPulse_ = 0;
-			// RESET is also the sequencer's time-1 input: return the template
-			// to its first event so Groove realigns with the clock instead of
-			// continuing wherever its free-running phase happened to be.
-			templatePhase_ = 0.0;
-			templatePrevGate_ = false;
-			resetTemplateNoteStates();
-		}
+		// A held-high clock has no edge at time 1; RESET supplied that pulse.
+		if (resetClockHigh && !clockEdge)
+			clockBarPulse_ = 1 % pulsesPerBar;
+		// Only the reset sample may skip a pulse.
+		recordSkipEdge_ = false;
 		if (clockEdge && clockMode_ == 1) {
 			retrigger();
 		}

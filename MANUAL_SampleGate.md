@@ -82,10 +82,11 @@ Supported WAV formats: 8/16/24/32-bit PCM and 32-bit float.
   length**, so the captured sample is exactly that number of beats/bars.
   While recording, the display shows the bar/beat progress next to the
   Normalize checkbox. Pressing **REC** again cancels the wait or stops the
-  capture early. **RESET** marks the next clock edge as bar 1; without RESET,
-  bars are counted from the first clock edge the module receives. With no
-  clock connected, **REC** records immediately as usual. The setting is stored
-  in the patch.
+  capture early. **RESET** marks time 1: if the clock is already high there
+  (Clocked holds its output high at time 1), recording starts at RESET itself;
+  otherwise it starts on the next clock edge. Without RESET, bars are counted
+  from the first clock edge the module receives. With no clock connected,
+  **REC** records immediately as usual. The setting is stored in the patch.
 - The playback engine can run in **Tape** (varispeed, pitch follows the tempo),
   **Drums (WSOLA)** (time-stretch, pitch is preserved) or **Slice** (continuous
   clock-synced audio with slice-driven onsets). The context menu selects the
