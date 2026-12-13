@@ -69,7 +69,9 @@ Supported WAV formats: 8/16/24/32-bit PCM and 32-bit float.
   use PLAY or RESET for that. In Tape mode tempo sync uses varispeed, so pitch
   follows the speed change; Drums (WSOLA) preserves pitch. If the clock stops,
   the last tempo is held (the display shows HOLD and the BPM readout dims) so
-  the loop does not jump in pitch.
+  the loop does not jump in pitch. The last measured tempo is also stored in
+  the patch, so a reopened patch starts at the right speed before the first
+  clock pulse arrives and then follows the clock as usual.
 - Clock PPQN (1, 2, 4, 8 or 24), the sync length and the clock mode are set in
   the module context menu. **Retrigger** restores the old per-pulse restart
   behavior; **Ignore** disables the clock.
@@ -117,6 +119,8 @@ template then sequences the audio itself:
   leaves silence after the slice until the next event. With **Reverse** on, the
   selected slice is read backwards from its end to its marker; the template
   still decides the event order.
+- **PLAY**, the **PLAY** input and **RESET** restart the pattern from its first
+  event (time 1) instead of resuming in the middle or in a silent gap.
 - Only one slice plays at a time. With **LOOP** off, playback stops after one
   pass through the template. All the normal editor snap, group and undo tools
   remain available.

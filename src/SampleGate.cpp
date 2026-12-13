@@ -1297,8 +1297,11 @@ struct SampleGate : Module {
 		syncRate_ = clockSyncRatio();
 		setParam(PLAY_PARAM, 1.f);
 		stretchNeedsReset_ = true;
-		if (templateFrozen_ && templateIndependent_)
-			templatePhase_ = 0.0;
+		// A fresh start always begins at the first template event. Normal
+		// linked templates are re-read from the audio phase on every block,
+		// but Slice+Groove advances its own phase, so without this it would
+		// resume mid-pattern (and possibly in a silent gap) after a stop.
+		templatePhase_ = 0.0;
 		templatePrevGate_ = false;
 		resetTemplateNoteStates();
 		if (!paramOn(FREEZE_PARAM) || freezeArmed_)
@@ -1320,8 +1323,8 @@ struct SampleGate : Module {
 		syncRate_ = clockSyncRatio();
 		setParam(PLAY_PARAM, 1.f);
 		stretchNeedsReset_ = true;
-		if (templateFrozen_ && templateIndependent_)
-			templatePhase_ = 0.0;
+		// RESET and retriggers restart the sequence from its first event too.
+		templatePhase_ = 0.0;
 		templatePrevGate_ = false;
 		resetTemplateNoteStates();
 		if (!paramOn(FREEZE_PARAM) || freezeArmed_)
@@ -2059,6 +2062,7 @@ struct SampleGate : Module {
 		bool rec = paramOn(REC_PARAM);
 		bool play = paramOn(PLAY_PARAM);
 		bool loopOn = paramOn(LOOP_PARAM);
+		bool playInputTriggered = false;
 
 		// Transport trigger inputs toggle the same state as the buttons.
 		if (inputs[REC_TRIG_INPUT].isConnected() && recTrig_.process(rescale(inputs[REC_TRIG_INPUT].getVoltage(), 0.1f, 1.f, 0.f, 1.f))) {
@@ -2067,6 +2071,7 @@ struct SampleGate : Module {
 		}
 		if (inputs[PLAY_TRIG_INPUT].isConnected() && playTrig_.process(rescale(inputs[PLAY_TRIG_INPUT].getVoltage(), 0.1f, 1.f, 0.f, 1.f))) {
 			play = !play;
+			playInputTriggered = true;
 			setParam(PLAY_PARAM, play ? 1.f : 0.f);
 		}
 		if (inputs[LOOP_TRIG_INPUT].isConnected() && loopTrig_.process(rescale(inputs[LOOP_TRIG_INPUT].getVoltage(), 0.1f, 1.f, 0.f, 1.f))) {
@@ -2131,6 +2136,20 @@ struct SampleGate : Module {
 		// Clock: measure the tempo. In tempo-sync mode the clock never
 		// restarts playback; the transport buttons and RESET do that.
 		bool clockConnected = inputs[CLOCK_INPUT].isConnected();
+		// Clocks that reset high (Impromptu Clocked and others) hold the
+		// output high while stopped, so the first pulse has no rising edge.
+		// When the PLAY input starts playback while the clock is already high,
+		// count that moment as the missing downbeat edge. The next real pulse
+		// then completes a full period and the tempo locks one beat earlier;
+		// with a saved tempo it is already correct from the first sample.
+		if (newPlay && !prevPlay && playInputTriggered && clockConnected &&
+				clockMode_ == 0 && clockBpm_ <= 0.f && clockSinceEdge_ > 1.0 &&
+				inputs[CLOCK_INPUT].getVoltage() > 1.f) {
+			clockHaveEdge_ = true;
+			clockSinceEdge_ = 0.0;
+			clockPeriodCount_ = 0;
+			clockPeriodPos_ = 0;
+		}
 		bool clockEdge = false;
 		if (clockConnected && clockTrig_.process(rescale(inputs[CLOCK_INPUT].getVoltage(), 0.1f, 1.f, 0.f, 1.f))) {
 			clockEdge = true;
@@ -2209,6 +2228,12 @@ struct SampleGate : Module {
 			int e = endFrameClamped();
 			pos_ = reverse_ ? (double)(e - 1) : (double)startFrame();
 			clockBarPulse_ = 0;
+			// RESET is also the sequencer's time-1 input: return the template
+			// to its first event so Groove realigns with the clock instead of
+			// continuing wherever its free-running phase happened to be.
+			templatePhase_ = 0.0;
+			templatePrevGate_ = false;
+			resetTemplateNoteStates();
 		}
 		if (clockEdge && clockMode_ == 1) {
 			retrigger();
@@ -2813,6 +2838,11 @@ struct SampleGate : Module {
 		json_object_set_new(rootJ, "clockMode", json_integer(clockMode_));
 		json_object_set_new(rootJ, "clockSyncBeats", json_integer(clockSyncBeats_));
 		json_object_set_new(rootJ, "clockPpqn", json_integer(clockPpqn_));
+		// Keep the last measured tempo as a start-up hint. Without it, a
+		// freshly loaded patch plays at natural speed until two clock edges
+		// have been measured, which is audible on loops that need varispeed.
+		if (clockBpm_ > 0.f)
+			json_object_set_new(rootJ, "clockBpm", json_real(clockBpm_));
 		json_object_set_new(rootJ, "normalizeAudio", json_boolean(normalizeAudio_));
 		json_object_set_new(rootJ, "quantizeRecord", json_boolean(quantizeRecord_));
 		json_object_set_new(rootJ, "saveRecordingWithPatch", json_boolean(saveRecordingWithPatch_));
@@ -2879,6 +2909,15 @@ struct SampleGate : Module {
 			int v = (int)json_integer_value(ppqnJ);
 			if (v == 1 || v == 2 || v == 4 || v == 8 || v == 24)
 				clockPpqn_ = v;
+		}
+		// Provisional tempo from the previous session. The next two clock
+		// edges replace it with the measured value; until then it keeps the
+		// first beats at the speed they had when the patch was saved.
+		json_t* bpmJ = json_object_get(rootJ, "clockBpm");
+		if (bpmJ) {
+			float v = (float)json_number_value(bpmJ);
+			if (v >= 5.f && v <= 400.f)
+				clockBpm_ = v;
 		}
 		json_t* normalizeJ = json_object_get(rootJ, "normalizeAudio");
 		if (normalizeJ)
