@@ -3949,7 +3949,7 @@ struct SampleGateWidget : ModuleWidget {
 		addToggle(Vec(33, 272), SampleGate::REC_PARAM, nvgRGB(0xd2, 0x3a, 0x3a));
 		addToggle(Vec(69, 272), SampleGate::PLAY_PARAM, nvgRGB(0x4a, 0x90, 0xd9));
 		addToggle(Vec(105, 272), SampleGate::LOOP_PARAM, nvgRGB(0xe0, 0xa6, 0x3a));
-		addToggle(Vec(141, 272), SampleGate::FREEZE_PARAM, nvgRGB(0x46, 0xc8, 0xd9));
+		addToggle(Vec(160, 272), SampleGate::FREEZE_PARAM, nvgRGB(0x46, 0xc8, 0xd9));
 		addInput(createInputCentered<PJ301MPort>(Vec(33, 302), module, SampleGate::REC_TRIG_INPUT));
 		addInput(createInputCentered<PJ301MPort>(Vec(69, 302), module, SampleGate::PLAY_TRIG_INPUT));
 		addInput(createInputCentered<PJ301MPort>(Vec(105, 302), module, SampleGate::LOOP_TRIG_INPUT));
@@ -4440,7 +4440,7 @@ struct SampleGateWidget : ModuleWidget {
 		text(33, 253, "REC", light, 7.f);
 		text(69, 253, "PLAY", light, 7.f);
 		text(105, 253, "LOOP", light, 7.f);
-		text(141, 253, "FREEZE", light, 7.f);
+		text(160, 253, "FREEZE", light, 7.f);
 		text(198, 253, "START", light, 7.f);
 		text(235, 253, "END", light, 7.f);
 
