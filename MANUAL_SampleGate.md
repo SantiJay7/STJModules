@@ -251,8 +251,9 @@ velocity strip below:
 - The bottom strip shows each event's **velocity** as the bar height and its
   **gate** as the bar width. Drag a bar vertically to change velocity; with a
   selection, all selected velocities change by the same amount. Drag its right
-  edge to change the gate end. Duration, gate and velocity are shared by all
-  voices in the chord.
+  edge to change the gate end; with a selection, all selected gates change by
+  the same amount and stop at their own note end. Duration, gate and velocity
+  are shared by all voices in the chord.
 - **Select**: Shift+click toggles a note/voice; drag on empty roll space to draw
   a marquee (Shift adds to the current selection); Ctrl+A selects everything.
   Clicking a gate bar selects the whole event.

@@ -1207,7 +1207,21 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 			}
 		} else if (dragMode_ == 3) {
 			float end = snapPhase(xToPhase(p.x));
-			ev.gateEnd = clampF(end, ev.start + 0.001f, ev.start + ev.duration);
+			if (dragNote_ >= 0 && dragNote_ < (int)dragStartTemplate_.size() && !dragSelection_.empty()) {
+				// Group gate resize: apply the primary gate edge's delta to
+				// every selected event, stopping each gate at its own note end.
+				const SampleGate::NoteEvent& primary = dragStartTemplate_[dragNote_];
+				float delta = end - (primary.start + primary.gateEnd);
+				for (int n = 0; n < m->templateNoteCount_ && n < (int)dragStartTemplate_.size(); n++) {
+					if (!dragEventMoving(n))
+						continue;
+					const SampleGate::NoteEvent& orig = dragStartTemplate_[n];
+					m->template_[n].gateEnd = clampF(orig.gateEnd + delta,
+						orig.start + 0.001f, orig.start + orig.duration);
+				}
+			} else {
+				ev.gateEnd = clampF(end, ev.start + 0.001f, ev.start + ev.duration);
+			}
 		} else if (dragMode_ == 4) {
 			float desired = snapPhase(xToPhase(p.x) - dragGrabPhase_);
 			applyGroupTime(groupTimeDelta(desired));
