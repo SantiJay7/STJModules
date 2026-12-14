@@ -4,6 +4,7 @@ Collection of modules for VCV Rack 2 by STJ (Santi Jay) — https://github.com/S
 
 ## Manuals
 
+- [Manual index](MANUALS.md)
 - [SampleGate manual](MANUAL_SampleGate.md)
 - [Wizar Matrix manual](MANUAL.md)
 
