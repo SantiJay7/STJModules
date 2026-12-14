@@ -542,15 +542,29 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 			return;
 		std::lock_guard<std::recursive_mutex> lock(m->mutex_);
 		if (gate_.contains(p)) {
+			// Pick the closest gate edge, not merely the first one within the
+			// tolerance. With short gates the 6 px handle can cover a
+			// neighbouring event, and resizing the wrong gate looks like the
+			// clicked one jumped to its minimum.
+			int edgeGate = -1;
+			float edgeDist = 6.f;
+			for (int i = 0; i < m->templateNoteCount_; i++) {
+				const SampleGate::NoteEvent& ev = m->template_[i];
+				float dist = fabsf(p.x - phaseToX(ev.gateEnd));
+				if (dist < edgeDist) {
+					edgeDist = dist;
+					edgeGate = i;
+				}
+			}
+			if (edgeGate >= 0) {
+				hoverGate_ = edgeGate;
+				hoverCursor_ = 1;
+				return;
+			}
 			for (int i = 0; i < m->templateNoteCount_; i++) {
 				const SampleGate::NoteEvent& ev = m->template_[i];
 				float x0 = phaseToX(ev.start);
 				float gx = phaseToX(ev.gateEnd);
-				if (fabsf(p.x - gx) <= 6.f) {
-					hoverGate_ = i;
-					hoverCursor_ = 1;
-					return;
-				}
 				float baseline = gate_.pos.y + gate_.size.y - 12.f;
 				float height = clampF(ev.velocity, 0.f, 1.f) * (gate_.size.y - 25.f);
 				float top = baseline - height;
@@ -694,7 +708,11 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 			dragStartEventStart_ = ev.start;
 			dragStartDuration_ = ev.duration;
 			dragStartGateEnd_ = ev.gateEnd;
-			dragGrabPhase_ = xToPhase(p.x) - ev.start;
+			float grabPhase = xToPhase(p.x);
+			// Edge drags keep the offset between the pointer and the edge,
+			// so clicking slightly inside a short note or gate does not
+			// collapse it on the first mouse movement.
+			dragGrabPhase_ = grabPhase - (hoverCursor_ == 1 ? ev.start + ev.duration : ev.start);
 		} else if (hoverGate_ >= 0) {
 			dragNote_ = hoverGate_;
 			dragVoice_ = -1;
@@ -704,7 +722,8 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 			dragStartEventStart_ = ev.start;
 			dragStartDuration_ = ev.duration;
 			dragStartGateEnd_ = ev.gateEnd;
-			dragGrabPhase_ = xToPhase(p.x) - ev.start;
+			float grabPhase = xToPhase(p.x);
+			dragGrabPhase_ = grabPhase - (hoverCursor_ == 1 ? ev.gateEnd : ev.start);
 		}
 	}
 
@@ -1184,7 +1203,7 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 			float delta = (dragStartPos_.y - p.y) / roll_.size.y * pitchSpan_;
 			applyGroupPitch(delta);
 		} else if (dragMode_ == 2) {
-			float end = snapPhase(xToPhase(p.x));
+			float end = snapPhase(xToPhase(p.x) - dragGrabPhase_);
 			if (dragNote_ >= 0 && dragNote_ < (int)dragStartTemplate_.size() && !dragSelection_.empty()) {
 				// Resize every selected event by the primary edge's delta. Each
 				// note stops at its own next onset, so group resize cannot overlap.
@@ -1206,12 +1225,12 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 				ev.gateEnd = clampF(dragStartGateEnd_, ev.start + 0.001f, ev.start + ev.duration);
 			}
 		} else if (dragMode_ == 3) {
-			float end = snapPhase(xToPhase(p.x));
+			float end = snapPhase(xToPhase(p.x) - dragGrabPhase_);
 			if (dragNote_ >= 0 && dragNote_ < (int)dragStartTemplate_.size() && !dragSelection_.empty()) {
 				// Group gate resize: apply the primary gate edge's delta to
 				// every selected event, stopping each gate at its own note end.
 				const SampleGate::NoteEvent& primary = dragStartTemplate_[dragNote_];
-				float delta = end - (primary.start + primary.gateEnd);
+				float delta = end - primary.gateEnd;
 				for (int n = 0; n < m->templateNoteCount_ && n < (int)dragStartTemplate_.size(); n++) {
 					if (!dragEventMoving(n))
 						continue;
