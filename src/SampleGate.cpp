@@ -3083,11 +3083,17 @@ struct SampleGate : Module {
 		if (normalizeJ)
 			normalizeAudio_ = json_boolean_value(normalizeJ);
 		json_t* fadeInJ = json_object_get(rootJ, "fadeInMs");
-		if (fadeInJ)
-			fadeInMs_ = clampF((float)json_number_value(fadeInJ), 0.f, SG_MAX_FADE_MS);
+		if (fadeInJ) {
+			float v = (float)json_number_value(fadeInJ);
+			if (std::isfinite(v))
+				fadeInMs_ = clampF(v, 0.f, SG_MAX_FADE_MS);
+		}
 		json_t* fadeOutJ = json_object_get(rootJ, "fadeOutMs");
-		if (fadeOutJ)
-			fadeOutMs_ = clampF((float)json_number_value(fadeOutJ), 0.f, SG_MAX_FADE_MS);
+		if (fadeOutJ) {
+			float v = (float)json_number_value(fadeOutJ);
+			if (std::isfinite(v))
+				fadeOutMs_ = clampF(v, 0.f, SG_MAX_FADE_MS);
+		}
 		json_t* quantizeJ = json_object_get(rootJ, "quantizeRecord");
 		if (quantizeJ)
 			quantizeRecord_ = json_boolean_value(quantizeJ);
@@ -4322,25 +4328,6 @@ struct SampleGateWidget : ModuleWidget {
 			nvgFillColor(vg, color);
 			nvgText(vg, x, y, s, NULL);
 		};
-		// Status text that sits over the waveform gets a small dark backing so
-		// it stays readable on bright material.
-		auto textRightBoxed = [&](float x, float y, const char* s, NVGcolor color, float fs = 6.5f) {
-			if (!APP->window->uiFont) return;
-			nvgFontFaceId(vg, APP->window->uiFont->handle);
-			nvgFontSize(vg, fs);
-			float b[4];
-			nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
-			nvgTextBounds(vg, 0.f, 0.f, s, NULL, b);
-			float tw = b[2] - b[0];
-			nvgBeginPath(vg);
-			nvgRoundedRect(vg, x - tw - 4.f, y - 5.5f, tw + 6.f, 11.f, 2.f);
-			nvgFillColor(vg, nvgRGBA(0x0f, 0x11, 0x18, 0xd8));
-			nvgFill(vg);
-			nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_MIDDLE);
-			nvgFillColor(vg, color);
-			nvgText(vg, x, y, s, NULL);
-		};
-
 		SampleGate* m = module_;
 		int nSamples = 0, frames = 0;
 		bool sampleOk = false, recording = false, playing = false;
@@ -4349,6 +4336,7 @@ struct SampleGateWidget : ModuleWidget {
 		bool reverseOn = false;
 		bool sliceMode = false, slicePending = false;
 		float fadeInMs = 0.f, fadeOutMs = 0.f;
+		double fadePassSec = 0.0;
 		std::vector<float> slices;
 		int sliceHover = -1, sliceDrag = -1;
 		float audioViewStart = 0.f, audioViewSize = 1.f;
@@ -4387,6 +4375,7 @@ struct SampleGateWidget : ModuleWidget {
 			reverseOn = m->paramOn(SampleGate::REVERSE_PARAM);
 			fadeInMs = m->fadeInMs_;
 			fadeOutMs = m->fadeOutMs_;
+			fadePassSec = m->fadePassSeconds();
 			qPending = m->recordWaitBar_;
 			qRecording = recording && m->recordQuantized_;
 			qPulseCount = m->recordPulseCount_;
@@ -4514,11 +4503,10 @@ struct SampleGateWidget : ModuleWidget {
 			// same pass duration as the audio engine, so the curve matches what
 			// is heard, including Reverse and Slice+Groove.
 			if (fadeInMs > 0.f || fadeOutMs > 0.f) {
-				double passSec = m->fadePassSeconds();
 				float regionW = ex - sx;
-				if (passSec > 0.0 && regionW > 0.f) {
-					float inPhase = (float)((double)fadeInMs / 1000.0 / passSec);
-					float outPhase = (float)((double)fadeOutMs / 1000.0 / passSec);
+				if (fadePassSec > 0.0 && regionW > 0.f) {
+					float inPhase = (float)((double)fadeInMs / 1000.0 / fadePassSec);
+					float outPhase = (float)((double)fadeOutMs / 1000.0 / fadePassSec);
 					auto envelope = [&](float p) {
 						float g = 1.f;
 						if (inPhase > 0.f)
@@ -4557,9 +4545,10 @@ struct SampleGateWidget : ModuleWidget {
 				nvgStroke(vg);
 			}
 
-			// Filename is painted last so the marker lines never hide it.
-			float nameY = clockConnected ? dy + 20.f : dy + 14.f;
-			fittedText(135, nameY, sampleName.c_str(), light, 7.f, dw - 18.f);
+			// Filename is painted last so the marker lines never hide it. It
+			// always sits one line below the waveform header, which may hold
+			// the clock mode, the Q-REC/Slice status and the tempo.
+			fittedText(135, dy + 20.f, sampleName.c_str(), light, 7.f, dw - 18.f);
 		}
 
 		// Bottom strip of the audio window: Normalize checkbox on the left,
@@ -4619,21 +4608,22 @@ struct SampleGateWidget : ModuleWidget {
 		nvgStrokeWidth(vg, 1.f);
 		nvgStroke(vg);
 
-		// Q-REC and Slice status sit just above the strip now, so they do not
-		// collide with the fade controls. The backing keeps them readable.
-		float statusY = waveBottom - 20.f;
+		// Q-REC and Slice status live in the waveform header, between the
+		// clock mode and the tempo, so they stay clear of the strip controls
+		// and of the fade envelope at the region edges.
+		float statusY = dy + 9.f;
 		if (qPending) {
-			textRightBoxed(dx + dw - 8.f, statusY, "Q-REC: next bar", gold, 6.5f);
+			text(135.f, statusY, "Q-REC: next bar", gold, 6.5f);
 		} else if (qRecording) {
 			int totalBeats = std::max(1, clockSyncBeats);
 			int beatsDone = qPulseCount / std::max(1, qPpqn);
 			std::string q = totalBeats >= 4
 				? string::f("Q-REC %d/%d bars", beatsDone / 4 + 1, totalBeats / 4)
 				: string::f("Q-REC %d/%d beats", beatsDone + 1, totalBeats);
-			textRightBoxed(dx + dw - 8.f, statusY, q.c_str(), nvgRGB(0xff, 0x60, 0x60), 6.5f);
+			text(135.f, statusY, q.c_str(), nvgRGB(0xff, 0x60, 0x60), 6.5f);
 		} else if (sliceMode) {
 			std::string s = slicePending ? "Analyzing slices..." : string::f("%d slices", (int)slices.size());
-			textRightBoxed(dx + dw - 8.f, statusY, s.c_str(), dim, 6.5f);
+			text(135.f, statusY, s.c_str(), dim, 6.5f);
 		}
 		if (clockConnected) {
 			std::string left;
