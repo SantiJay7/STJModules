@@ -52,6 +52,9 @@ static constexpr float SG_PITCH_MAX_HZ = 3000.f;
 // history needs a few updates, so 120 ms covers the transition.
 static constexpr float SG_RECORD_PITCH_SETTLE = 0.12f;
 static constexpr int SG_MAX_SLICES = 128;
+// Fade-in/fade-out controls in the audio strip. The value is milliseconds of
+// output time; zero disables the corresponding fade.
+static constexpr float SG_MAX_FADE_MS = 5000.f;
 
 // Human-readable sync length. 4 beats = 1 bar in 4/4.
 static std::string sgSyncLengthName(int beats) {
@@ -242,6 +245,10 @@ struct SampleGate : Module {
 	// Peak-normalize the sample to full scale. Applied when the option is
 	// switched on, after each recording and when loading a WAV file.
 	bool normalizeAudio_ = false;
+	// Audio-only fades at the beginning and end of each playback pass.
+	// Stored as milliseconds of output time; zero disables the fade.
+	float fadeInMs_ = 0.f;
+	float fadeOutMs_ = 0.f;
 	// Optional export of REC captures as WAV files referenced by the patch.
 	// The actual disk write is deferred to the UI thread; only the flag and a
 	// generation counter cross from the audio thread.
@@ -860,6 +867,48 @@ struct SampleGate : Module {
 		// must still advance forwards: its first event belongs at time zero.
 		double elapsed = reverse_ ? ((double)(e - 1) - pos) : (pos - (double)s);
 		return clampF(elapsed / span, 0.0, 1.0);
+	}
+
+	// Smooth fade curve: zero slope at both ends, so a fade starts and reaches
+	// full level without a visible corner in the envelope.
+	static float fadeCurve(float t) {
+		if (t <= 0.f)
+			return 0.f;
+		if (t >= 1.f)
+			return 1.f;
+		return 0.5f - 0.5f * std::cos((float)M_PI * t);
+	}
+
+	// progress: 0 at the beginning of the pass, 1 at its end. passSeconds is
+	// the real duration of the pass after clock sync and engine mode, so the
+	// fade times stay in wall-clock milliseconds regardless of sample rate or
+	// playback speed.
+	float fadeGain(double progress, double passSeconds) const {
+		if (passSeconds <= 0.0)
+			return 1.f;
+		float gain = 1.f;
+		if (fadeInMs_ > 0.f) {
+			double t = progress * passSeconds / ((double)fadeInMs_ * 0.001);
+			gain *= fadeCurve((float)t);
+		}
+		if (fadeOutMs_ > 0.f) {
+			double t = (1.0 - progress) * passSeconds / ((double)fadeOutMs_ * 0.001);
+			gain *= fadeCurve((float)t);
+		}
+		return gain;
+	}
+
+	// Progress of the playhead inside the current region. Reverse playback
+	// starts at END and ends at START, so the fade labels follow the audible
+	// direction rather than the sample coordinates.
+	double playbackProgress(double pos, int s, int e) const {
+		if (e <= s)
+			return 0.0;
+		double progress = reverse_ ? ((double)(e - 1) - pos) : (pos - (double)s);
+		progress /= (double)(e - s);
+		if (progress < 0.0) return 0.0;
+		if (progress > 1.0) return 1.0;
+		return progress;
 	}
 
 	void closeRecordNoteAtPhase(double phase) {
@@ -2352,6 +2401,10 @@ struct SampleGate : Module {
 		}
 
 		float outL = 0.f, outR = 0.f;
+		// Audio-only fade envelope for the pass that produced this sample.
+		// It is applied after the CV analysis so the converter still hears the
+		// original recording at the region edges.
+		float playbackFade = 1.f;
 		bool sliceSequenceActive = false;
 		bool audition = auditionActive_ && templateFrozen_ && !samples_.empty();
 		if (recording_) {
@@ -2377,6 +2430,10 @@ struct SampleGate : Module {
 			sliceSequenceActive = renderSliceSequence(outL, outR, dt);
 			if (sliceSequenceActive) {
 				// The template has already driven both phase and audio position.
+				// Its envelope follows the whole pattern, not each slice, so the
+				// groove keeps its internal accents.
+				if (!audition)
+					playbackFade = fadeGain(templatePhase_, templateLengthSeconds());
 			} else if (stretchMode_ != SGStretcher::TAPE && stretchMode_ != SGStretcher::SLICE && f > 0) {
 				// TRANX is a CV-only transpose: it never varispeeds the audio.
 				float pitch = 1.f;
@@ -2410,6 +2467,10 @@ struct SampleGate : Module {
 				if (stretcher_.render(sl, sr, syncRate_, pitch)) {
 					outL = sl * 5.f;
 					outR = sr * 5.f;
+					if (!audition && wavSampleRate_ > 0.f && syncRate_ > 0.f) {
+						double passSeconds = (double)(e - s) / ((double)wavSampleRate_ * (double)syncRate_);
+						playbackFade = fadeGain(playbackProgress(prevPos, s, e), passSeconds);
+					}
 					pos_ = stretcher_.position();
 					bool wrapped = reverse_ ? (pos_ > prevPos) : (pos_ < prevPos);
 					if (wrapped)
@@ -2435,6 +2496,10 @@ struct SampleGate : Module {
 				frac = clampF(frac, 0.f, 1.f);
 				outL = (samples_[i0 * 2] * (1.f - frac) + samples_[i1 * 2] * frac) * 5.f;
 				outR = (samples_[i0 * 2 + 1] * (1.f - frac) + samples_[i1 * 2 + 1] * frac) * 5.f;
+				if (!audition && wavSampleRate_ > 0.f && syncRate_ > 0.f) {
+					double passSeconds = (double)(e - s) / ((double)wavSampleRate_ * (double)syncRate_);
+					playbackFade = fadeGain(playbackProgress(pos_, s, e), passSeconds);
+				}
 				// TRANX is a CV-only transpose: playback rate follows clock
 				// sync in Tape and Slice, never the transpose input.
 				double rate = (double)wavSampleRate_ / args.sampleRate * (double)syncRate_;
@@ -2834,6 +2899,10 @@ struct SampleGate : Module {
 		}
 	}
 
+	// The fade is audio-only: the converter above already analyzed the
+	// unfaded signal, so captured notes at the region edges stay intact.
+	outL *= playbackFade;
+	outR *= playbackFade;
 	outputs[AUDIO_OUT_L].setVoltage(outL);
 	outputs[AUDIO_OUT_R].setVoltage(outR);
 	if (templateFrozen_ && mode == 1) {
@@ -2923,6 +2992,8 @@ struct SampleGate : Module {
 		if (clockBpm_ > 0.f)
 			json_object_set_new(rootJ, "clockBpm", json_real(clockBpm_));
 		json_object_set_new(rootJ, "normalizeAudio", json_boolean(normalizeAudio_));
+		json_object_set_new(rootJ, "fadeInMs", json_real(fadeInMs_));
+		json_object_set_new(rootJ, "fadeOutMs", json_real(fadeOutMs_));
 		json_object_set_new(rootJ, "quantizeRecord", json_boolean(quantizeRecord_));
 		json_object_set_new(rootJ, "saveRecordingWithPatch", json_boolean(saveRecordingWithPatch_));
 		json_object_set_new(rootJ, "stretchMode", json_integer(stretchMode_));
@@ -3001,6 +3072,12 @@ struct SampleGate : Module {
 		json_t* normalizeJ = json_object_get(rootJ, "normalizeAudio");
 		if (normalizeJ)
 			normalizeAudio_ = json_boolean_value(normalizeJ);
+		json_t* fadeInJ = json_object_get(rootJ, "fadeInMs");
+		if (fadeInJ)
+			fadeInMs_ = clampF((float)json_number_value(fadeInJ), 0.f, SG_MAX_FADE_MS);
+		json_t* fadeOutJ = json_object_get(rootJ, "fadeOutMs");
+		if (fadeOutJ)
+			fadeOutMs_ = clampF((float)json_number_value(fadeOutJ), 0.f, SG_MAX_FADE_MS);
 		json_t* quantizeJ = json_object_get(rootJ, "quantizeRecord");
 		if (quantizeJ)
 			quantizeRecord_ = json_boolean_value(quantizeJ);
@@ -3784,6 +3861,87 @@ struct SampleGateReverseArea : widget::OpaqueWidget {
 	}
 };
 
+// Vertical-drag text control for the fade-in/fade-out times. The label and
+// value are painted by SampleGateWidget; this widget only owns the hit area,
+// the cursor and the drag gesture.
+struct SampleGateFadeArea : widget::OpaqueWidget {
+	SampleGate* module_ = NULL;
+	bool fadeIn_ = true;
+	bool dragging_ = false;
+	float dragValue_ = 0.f;
+	GLFWcursor* vCursor_ = NULL;
+
+	SampleGateFadeArea(SampleGate* module, bool fadeIn) : module_(module), fadeIn_(fadeIn) {
+		vCursor_ = glfwCreateStandardCursor(GLFW_VRESIZE_CURSOR);
+	}
+	~SampleGateFadeArea() {
+		if (vCursor_)
+			glfwDestroyCursor(vCursor_);
+	}
+
+	float value() const {
+		if (!module_)
+			return 0.f;
+		return fadeIn_ ? module_->fadeInMs_ : module_->fadeOutMs_;
+	}
+	void setValue(float v) {
+		if (!module_)
+			return;
+		v = std::max(0.f, std::min(SG_MAX_FADE_MS, v));
+		v = std::round(v);
+		std::lock_guard<std::recursive_mutex> lock(module_->mutex_);
+		if (fadeIn_)
+			module_->fadeInMs_ = v;
+		else
+			module_->fadeOutMs_ = v;
+	}
+
+	void onButton(const ButtonEvent& e) override {
+		if (e.button != GLFW_MOUSE_BUTTON_LEFT) {
+			OpaqueWidget::onButton(e);
+			return;
+		}
+		if (e.action == GLFW_PRESS) {
+			dragging_ = true;
+			dragValue_ = value();
+			e.consume(this);
+		} else if (e.action == GLFW_RELEASE) {
+			dragging_ = false;
+			e.consume(this);
+		}
+	}
+	void onDragMove(const DragMoveEvent& e) override {
+		if (!dragging_)
+			return;
+		float sensitivity = 10.f;
+		if (APP->window->getMods() & RACK_MOD_SHIFT)
+			sensitivity = 1.f;
+		else if (APP->window->getMods() & RACK_MOD_CTRL)
+			sensitivity = 100.f;
+		dragValue_ = std::max(0.f, std::min(SG_MAX_FADE_MS, dragValue_ - e.mouseDelta.y * sensitivity));
+		setValue(dragValue_);
+		e.consume(this);
+	}
+	void onDragEnd(const DragEndEvent& e) override {
+		dragging_ = false;
+		e.consume(this);
+	}
+	void onDoubleClick(const DoubleClickEvent& e) override {
+		dragging_ = false;
+		setValue(0.f);
+		e.consume(this);
+	}
+	void onHover(const HoverEvent& e) override {
+		if (APP && APP->window)
+			glfwSetCursor(APP->window->win, vCursor_);
+		e.consume(this);
+	}
+	void onLeave(const LeaveEvent& e) override {
+		if (APP && APP->window)
+			glfwSetCursor(APP->window->win, NULL);
+	}
+};
+
 // Audio-window interaction for Slice markers and waveform zoom. This is a
 // plain Widget (not OpaqueWidget) so clicks outside Slice still fall through
 // to ModuleWidget and can move the module normally.
@@ -4020,6 +4178,14 @@ struct SampleGateWidget : ModuleWidget {
 		reverseArea->box = reverseCheckHit();
 		addChild(reverseArea);
 
+		// Text-only fade controls, to the right of Reverse.
+		SampleGateFadeArea* fadeInArea = new SampleGateFadeArea(module, true);
+		fadeInArea->box = fadeInHit();
+		addChild(fadeInArea);
+		SampleGateFadeArea* fadeOutArea = new SampleGateFadeArea(module, false);
+		fadeOutArea->box = fadeOutHit();
+		addChild(fadeOutArea);
+
 		// CV template editor overlay (shown when FREEZE is on).
 		editor_ = new SampleGateEditor(module);
 		editor_->onEdit = [this]() { openPianoRoll(); };
@@ -4039,11 +4205,21 @@ struct SampleGateWidget : ModuleWidget {
 		return Rect(Vec(15.f, 126.f), Vec(69.f, 16.f));
 	}
 	// Reverse checkbox and its clickable label, directly after Normalize.
+	// It sits slightly left of its original position so the two fade text
+	// controls fit comfortably on the right side of the strip.
 	Rect reverseCheckBox() const {
-		return Rect(Vec(98.f, 131.f), Vec(8.f, 8.f));
+		return Rect(Vec(92.f, 131.f), Vec(8.f, 8.f));
 	}
 	Rect reverseCheckHit() const {
-		return Rect(Vec(90.f, 126.f), Vec(48.f, 16.f));
+		return Rect(Vec(84.f, 126.f), Vec(48.f, 16.f));
+	}
+	// Text-only fade controls to the right of Reverse. The whole label/value
+	// area is draggable.
+	Rect fadeInHit() const {
+		return Rect(Vec(136.f, 126.f), Vec(60.f, 16.f));
+	}
+	Rect fadeOutHit() const {
+		return Rect(Vec(200.f, 126.f), Vec(59.f, 16.f));
 	}
 
 	void draw(const DrawArgs& args) override {
@@ -4136,6 +4312,24 @@ struct SampleGateWidget : ModuleWidget {
 			nvgFillColor(vg, color);
 			nvgText(vg, x, y, s, NULL);
 		};
+		// Status text that sits over the waveform gets a small dark backing so
+		// it stays readable on bright material.
+		auto textRightBoxed = [&](float x, float y, const char* s, NVGcolor color, float fs = 6.5f) {
+			if (!APP->window->uiFont) return;
+			nvgFontFaceId(vg, APP->window->uiFont->handle);
+			nvgFontSize(vg, fs);
+			float b[4];
+			nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+			nvgTextBounds(vg, 0.f, 0.f, s, NULL, b);
+			float tw = b[2] - b[0];
+			nvgBeginPath(vg);
+			nvgRoundedRect(vg, x - tw - 4.f, y - 5.5f, tw + 6.f, 11.f, 2.f);
+			nvgFillColor(vg, nvgRGBA(0x0f, 0x11, 0x18, 0xd8));
+			nvgFill(vg);
+			nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_MIDDLE);
+			nvgFillColor(vg, color);
+			nvgText(vg, x, y, s, NULL);
+		};
 
 		SampleGate* m = module_;
 		int nSamples = 0, frames = 0;
@@ -4144,6 +4338,7 @@ struct SampleGateWidget : ModuleWidget {
 		bool normalizeOn = false, qPending = false, qRecording = false;
 		bool reverseOn = false;
 		bool sliceMode = false, slicePending = false;
+		float fadeInMs = 0.f, fadeOutMs = 0.f;
 		std::vector<float> slices;
 		int sliceHover = -1, sliceDrag = -1;
 		float audioViewStart = 0.f, audioViewSize = 1.f;
@@ -4180,6 +4375,8 @@ struct SampleGateWidget : ModuleWidget {
 			clockActive = m->clockActive_;
 			normalizeOn = m->normalizeAudio_;
 			reverseOn = m->paramOn(SampleGate::REVERSE_PARAM);
+			fadeInMs = m->fadeInMs_;
+			fadeOutMs = m->fadeOutMs_;
 			qPending = m->recordWaitBar_;
 			qRecording = recording && m->recordQuantized_;
 			qPulseCount = m->recordPulseCount_;
@@ -4361,18 +4558,38 @@ struct SampleGateWidget : ModuleWidget {
 			nvgStroke(vg);
 		}
 		textLeft(rc.pos.x + 12.f, rc.pos.y + rc.size.y * 0.5f, "Reverse", reverseOn ? light : dim, 6.5f);
+
+		// Text-only fade controls to the right of Reverse. The label/value
+		// areas are draggable SampleGateFadeArea widgets.
+		float fadeY = rc.pos.y + rc.size.y * 0.5f;
+		textLeft(137.f, fadeY, "F. in", fadeInMs > 0.f ? light : dim, 6.5f);
+		textRight(194.f, fadeY, string::f("%dms", (int)std::lround(fadeInMs)).c_str(),
+			fadeInMs > 0.f ? cyan : dim, 6.5f);
+		textLeft(201.f, fadeY, "F. out", fadeOutMs > 0.f ? light : dim, 6.5f);
+		textRight(257.f, fadeY, string::f("%dms", (int)std::lround(fadeOutMs)).c_str(),
+			fadeOutMs > 0.f ? cyan : dim, 6.5f);
+		nvgBeginPath(vg);
+		nvgMoveTo(vg, 198.f, rc.pos.y + 3.f);
+		nvgLineTo(vg, 198.f, rc.pos.y + rc.size.y - 3.f);
+		nvgStrokeColor(vg, nvgRGB(0x3a, 0x3a, 0x4a));
+		nvgStrokeWidth(vg, 1.f);
+		nvgStroke(vg);
+
+		// Q-REC and Slice status sit just above the strip now, so they do not
+		// collide with the fade controls. The backing keeps them readable.
+		float statusY = waveBottom - 20.f;
 		if (qPending) {
-			textRight(dx + dw - 8.f, waveBottom - 7.f, "Q-REC: next bar", gold, 6.5f);
+			textRightBoxed(dx + dw - 8.f, statusY, "Q-REC: next bar", gold, 6.5f);
 		} else if (qRecording) {
 			int totalBeats = std::max(1, clockSyncBeats);
 			int beatsDone = qPulseCount / std::max(1, qPpqn);
 			std::string q = totalBeats >= 4
 				? string::f("Q-REC %d/%d bars", beatsDone / 4 + 1, totalBeats / 4)
 				: string::f("Q-REC %d/%d beats", beatsDone + 1, totalBeats);
-			textRight(dx + dw - 8.f, waveBottom - 7.f, q.c_str(), nvgRGB(0xff, 0x60, 0x60), 6.5f);
+			textRightBoxed(dx + dw - 8.f, statusY, q.c_str(), nvgRGB(0xff, 0x60, 0x60), 6.5f);
 		} else if (sliceMode) {
 			std::string s = slicePending ? "Analyzing slices..." : string::f("%d slices", (int)slices.size());
-			textRight(dx + dw - 8.f, waveBottom - 7.f, s.c_str(), dim, 6.5f);
+			textRightBoxed(dx + dw - 8.f, statusY, s.c_str(), dim, 6.5f);
 		}
 		if (clockConnected) {
 			std::string left;

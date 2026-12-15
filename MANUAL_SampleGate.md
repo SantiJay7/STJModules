@@ -21,6 +21,17 @@ and derive a V/Oct pitch CV and a Gate from the audio.
   region is heard backwards. It works in Tape, Drums (WSOLA) and Slice, follows
   clock sync, and is stored in the patch. RESET returns the head to the
   direction's beginning (END when reverse is on).
+- **F. in** and **F. out** are the text controls to the right of **Reverse**.
+  They set the audio fade-in and fade-out times in milliseconds (0–5000 ms;
+  0 means no fade). Drag up or down over the label or number to change the
+  value: 10 ms per pixel, **Shift** for 1 ms steps and **Ctrl/Cmd** for 100 ms
+  steps; double-click resets to 0. The fades follow the audible pass, so with
+  **Reverse** on **F. in** applies at END and **F. out** at START. With
+  **LOOP** on they are applied on every pass; use both fades (or neither) for
+  a click-free loop boundary. In Slice+Groove the envelope follows the whole
+  pattern, not each individual slice. Fades affect the audio
+  outputs only: the audio-to-CV converter still analyzes the unfaded signal,
+  and the editor audition is not faded. The values are stored in the patch.
 - By default, recorded samples are kept only for the current session. Enable
   **Save recording with patch** in the context menu to export each REC capture
   as a standard stereo **24-bit WAV** and store its path in the patch. The first
