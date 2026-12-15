@@ -317,9 +317,10 @@ struct SampleGate : Module {
 
 	// CV template: recorded note events from one START/END cycle.
 	// start/duration are fractions of the loop (0..1), so the template follows
-	// the loop when the tempo changes. Bars are capped at 8.
-	static constexpr int SG_MAX_TEMPLATE_NOTES = 128;
-	static constexpr int SG_MAX_TEMPLATE_BARS = 8;
+	// the loop when the tempo changes. Bars are capped at 16; the event budget
+	// still allows 16th notes across all 16 bars.
+	static constexpr int SG_MAX_TEMPLATE_NOTES = 256;
+	static constexpr int SG_MAX_TEMPLATE_BARS = 16;
 	struct NoteEvent {
 		float start = 0.f;
 		float duration = 0.f; // musical duration until the next onset
@@ -689,7 +690,7 @@ struct SampleGate : Module {
 			template_[i] = NoteEvent();
 	}
 
-	// Bars spanned by the START/END region, capped at 8 so the corrector
+	// Bars spanned by the START/END region, capped at 16 so the corrector
 	// stays readable. With a clock, one bar = 4 beats at the detected BPM;
 	// without a clock, use 120 BPM as reference.
 	int computeTemplateBars() {
@@ -3429,7 +3430,7 @@ struct SampleGateEditor : Widget {
 		else if (!frozen && visible)
 			hide();
 		if (frozen) {
-			zoomBars_ = std::min(8, std::max(1, zoomBars_));
+			zoomBars_ = std::min(SampleGate::SG_MAX_TEMPLATE_BARS, std::max(1, zoomBars_));
 			clampScroll();
 		}
 	}
@@ -3752,7 +3753,7 @@ struct SampleGateEditor : Widget {
 		if (APP->window->getMods() & RACK_MOD_CTRL) {
 			float phase = xToPhase(p.x);
 			if (e.scrollDelta.y > 0)
-				zoomBars_ = std::min(8, zoomBars_ * 2);
+				zoomBars_ = std::min(SampleGate::SG_MAX_TEMPLATE_BARS, zoomBars_ * 2);
 			else
 				zoomBars_ = std::max(1, zoomBars_ / 2);
 			// Keep the phase under the cursor stable after zooming.

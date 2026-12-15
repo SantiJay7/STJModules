@@ -1587,7 +1587,7 @@ struct SampleGateEditorOverlay : widget::OpaqueWidget {
 		if (APP->window->getMods() & RACK_MOD_CTRL) {
 			float phase = xToPhase(e.pos.x);
 			if (e.scrollDelta.y > 0)
-				zoomBars_ = std::min(8, zoomBars_ * 2);
+				zoomBars_ = std::min(SampleGate::SG_MAX_TEMPLATE_BARS, zoomBars_ * 2);
 			else
 				zoomBars_ = std::max(1, zoomBars_ / 2);
 			float newScroll = phase * bars() - (e.pos.x - roll_.pos.x) / roll_.size.x * barsVisible();

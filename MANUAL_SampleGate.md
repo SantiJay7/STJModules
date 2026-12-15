@@ -223,9 +223,9 @@ read-only overview of the template. Press **EDIT** in its top-right corner to
 open the full piano-roll editor; **CLOSE** or **Esc** returns to the module.
 The sample keeps playing, so you can compare the captured CV against the audio.
 
-- **Template length** initially follows the START/END region, capped at **8
+- **Template length** initially follows the START/END region, capped at **16
   bars**. The editor's **BARS** menu can instead choose an independent length
-  from 1 to 8 bars. Notes keep their positions in beats: growing adds empty
+  from 1 to 16 bars. Notes keep their positions in beats: growing adds empty
   bars at the end, while shrinking clips or removes events beyond the new end.
   An independent template follows the connected clock's tempo, or the captured
   bar duration without a clock, and deliberately does not restart with the
