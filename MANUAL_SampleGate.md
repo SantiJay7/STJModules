@@ -29,9 +29,12 @@ and derive a V/Oct pitch CV and a Gate from the audio.
   **Reverse** on **F. in** applies at END and **F. out** at START. With
   **LOOP** on they are applied on every pass; use both fades (or neither) for
   a click-free loop boundary. In Slice+Groove the envelope follows the whole
-  pattern, not each individual slice. Fades affect the audio
-  outputs only: the audio-to-CV converter still analyzes the unfaded signal,
-  and the editor audition is not faded. The values are stored in the patch.
+  pattern, not each individual slice. When either fade is non-zero, a thin
+  cyan envelope is drawn over the active region in the waveform, following the
+  playback direction (in Reverse the fade-in curve is at END). Fades affect the
+  audio outputs only: the audio-to-CV converter still analyzes the unfaded
+  signal, and the editor audition is not faded. The values are stored in the
+  patch.
 - By default, recorded samples are kept only for the current session. Enable
   **Save recording with patch** in the context menu to export each REC capture
   as a standard stereo **24-bit WAV** and store its path in the patch. The first

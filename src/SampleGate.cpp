@@ -726,6 +726,20 @@ struct SampleGate : Module {
 		return seconds;
 	}
 
+	// Real duration of one playback pass, matching the engine that is
+	// currently producing audio. Slice+Groove follows its pattern length;
+	// Tape, WSOLA and plain Slice follow the START/END region after clock
+	// sync. Used by both the fade envelope and its waveform overlay.
+	double fadePassSeconds() {
+		int mode = clamp((int)std::lround(params[MODE_PARAM].getValue()), 0, 2);
+		if (stretchMode_ == SGStretcher::SLICE && templateFrozen_ && templateValid_ &&
+				templateNoteCount_ > 0 && mode == 2)
+			return templateLengthSeconds();
+		if (wavSampleRate_ <= 0.f || syncRate_ <= 0.f)
+			return 0.0;
+		return regionSeconds() / (double)syncRate_;
+	}
+
 	void resetTemplateNoteStates() {
 		templatePrevNote_ = -1;
 		sliceLastIndex_ = -1;
@@ -2433,7 +2447,7 @@ struct SampleGate : Module {
 				// Its envelope follows the whole pattern, not each slice, so the
 				// groove keeps its internal accents.
 				if (!audition)
-					playbackFade = fadeGain(templatePhase_, templateLengthSeconds());
+					playbackFade = fadeGain(templatePhase_, fadePassSeconds());
 			} else if (stretchMode_ != SGStretcher::TAPE && stretchMode_ != SGStretcher::SLICE && f > 0) {
 				// TRANX is a CV-only transpose: it never varispeeds the audio.
 				float pitch = 1.f;
@@ -2467,10 +2481,8 @@ struct SampleGate : Module {
 				if (stretcher_.render(sl, sr, syncRate_, pitch)) {
 					outL = sl * 5.f;
 					outR = sr * 5.f;
-					if (!audition && wavSampleRate_ > 0.f && syncRate_ > 0.f) {
-						double passSeconds = (double)(e - s) / ((double)wavSampleRate_ * (double)syncRate_);
-						playbackFade = fadeGain(playbackProgress(prevPos, s, e), passSeconds);
-					}
+					if (!audition)
+						playbackFade = fadeGain(playbackProgress(prevPos, s, e), fadePassSeconds());
 					pos_ = stretcher_.position();
 					bool wrapped = reverse_ ? (pos_ > prevPos) : (pos_ < prevPos);
 					if (wrapped)
@@ -2496,10 +2508,8 @@ struct SampleGate : Module {
 				frac = clampF(frac, 0.f, 1.f);
 				outL = (samples_[i0 * 2] * (1.f - frac) + samples_[i1 * 2] * frac) * 5.f;
 				outR = (samples_[i0 * 2 + 1] * (1.f - frac) + samples_[i1 * 2 + 1] * frac) * 5.f;
-				if (!audition && wavSampleRate_ > 0.f && syncRate_ > 0.f) {
-					double passSeconds = (double)(e - s) / ((double)wavSampleRate_ * (double)syncRate_);
-					playbackFade = fadeGain(playbackProgress(pos_, s, e), passSeconds);
-				}
+				if (!audition)
+					playbackFade = fadeGain(playbackProgress(pos_, s, e), fadePassSeconds());
 				// TRANX is a CV-only transpose: playback rate follows clock
 				// sync in Tape and Slice, never the transpose input.
 				double rate = (double)wavSampleRate_ / args.sampleRate * (double)syncRate_;
@@ -4499,6 +4509,40 @@ struct SampleGateWidget : ModuleWidget {
 			nvgStrokeColor(vg, nvgRGB(0xe0, 0x70, 0x40));
 			nvgStrokeWidth(vg, 1.4f);
 			nvgStroke(vg);
+
+			// Fade envelope, anchored to the START/END markers. It uses the
+			// same pass duration as the audio engine, so the curve matches what
+			// is heard, including Reverse and Slice+Groove.
+			if (fadeInMs > 0.f || fadeOutMs > 0.f) {
+				double passSec = m->fadePassSeconds();
+				float regionW = ex - sx;
+				if (passSec > 0.0 && regionW > 0.f) {
+					float inPhase = (float)((double)fadeInMs / 1000.0 / passSec);
+					float outPhase = (float)((double)fadeOutMs / 1000.0 / passSec);
+					auto envelope = [&](float p) {
+						float g = 1.f;
+						if (inPhase > 0.f)
+							g *= SampleGate::fadeCurve(p / inPhase);
+						if (outPhase > 0.f)
+							g *= SampleGate::fadeCurve((1.f - p) / outPhase);
+						return g;
+					};
+					const int segments = 32;
+					nvgBeginPath(vg);
+					for (int i = 0; i <= segments; i++) {
+						float p = (float)i / (float)segments;
+						float x = reverseOn ? (ex - regionW * p) : (sx + regionW * p);
+						float y = y1 - envelope(p) * (y1 - y0);
+						if (i == 0)
+							nvgMoveTo(vg, x, y);
+						else
+							nvgLineTo(vg, x, y);
+					}
+					nvgStrokeColor(vg, nvgRGBA(0x46, 0xc8, 0xd9, 0x90));
+					nvgStrokeWidth(vg, 1.1f);
+					nvgStroke(vg);
+				}
+			}
 
 			// Playhead.
 			if (playing) {
