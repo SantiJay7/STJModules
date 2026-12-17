@@ -13,9 +13,11 @@ and derive a V/Oct pitch CV and a Gate from the audio.
 - If only one input is patched, it is copied to both channels.
 - **Normalize audio** is the checkbox in the bottom-left corner of the audio
   display. When enabled, the current sample is peak-normalized to full scale
-  immediately, and every new recording or loaded WAV is normalized too. Both
-  channels share one gain, so the stereo balance is preserved. Silent samples
-  are left untouched. The setting is stored in the patch.
+  immediately, and every new recording or loaded WAV is normalized too.
+  Unchecking it restores the original audio level: normalization is
+  non-destructive and the source samples are kept untouched. Both channels
+  share one gain, so the stereo balance is preserved. Silent samples are left
+  untouched. The setting is stored in the patch.
 - **Reverse** is the checkbox immediately to the right of **Normalize audio**.
   When enabled, the playback head travels from **END** to **START** and the
   region is heard backwards. It works in Tape, Drums (WSOLA) and Slice, follows
@@ -47,7 +49,8 @@ and derive a V/Oct pitch CV and a Gate from the audio.
   shown.
 - This export applies **only to REC recordings**. Loaded or dropped WAV files
   are never copied or overwritten: the patch keeps referencing their original
-  path, and Normalize only changes the audio in memory, not the file on disk.
+  path, and Normalize only affects the loaded sample in memory, not the file on
+  disk.
 - Loaded WAV files and exported recordings are restored from their path when
   the patch is reopened.
 

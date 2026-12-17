@@ -242,9 +242,11 @@ struct SampleGate : Module {
 	float wavSampleRate_ = 48000.f;
 	std::string sampleName_;
 	std::string samplePath_;
-	// Peak-normalize the sample to full scale. Applied when the option is
-	// switched on, after each recording and when loading a WAV file.
+	// Peak-normalize the sample to full scale. Non-destructive: the source
+	// samples stay untouched and the gain is applied to playback, analysis and
+	// the waveform, so unchecking the option restores the original audio.
 	bool normalizeAudio_ = false;
+	float normalizeGain_ = 1.f;
 	// Audio-only fades at the beginning and end of each playback pass.
 	// Stored as milliseconds of output time; zero disables the fade.
 	float fadeInMs_ = 0.f;
@@ -1220,6 +1222,7 @@ struct SampleGate : Module {
 		size_t maxFrames = (size_t)(SG_MAX_RECORD_SECONDS * sampleRate);
 		if (maxFrames > 0) samples_.reserve(maxFrames * 2);
 		sampleFrames_ = 0.f;
+		normalizeGain_ = 1.f;
 		sampleName_ = "Recording...";
 		samplePath_.clear();
 		wavSampleRate_ = sampleRate;
@@ -1251,12 +1254,15 @@ struct SampleGate : Module {
 			sampleName_ = "Recorded";
 			if (normalizeAudio_)
 				normalizeSample();
+			else
+				normalizeGain_ = 1.f;
 			if (saveRecordingWithPatch_)
 				recordingSavePending_ = true;
 			if (stretchMode_ == SGStretcher::SLICE)
 				requestSliceAnalysis(true, true);
 		} else {
 			sampleFrames_ = 0.f;
+			normalizeGain_ = 1.f;
 			sampleName_.clear();
 		}
 		pos_ = 0.0;
@@ -1264,24 +1270,26 @@ struct SampleGate : Module {
 		resetConverter();
 	}
 
-	// Scale the whole sample so its loudest frame reaches full scale. Both
-	// channels share one gain, so the stereo balance is preserved. Silent or
-	// already normalized samples are left untouched.
+	// Compute the peak-normalization gain from the untouched source samples.
+	// Both channels share one gain, so the stereo balance is preserved. Silent
+	// and already-normalized samples stay untouched (gain 1).
 	void normalizeSample() {
 		std::lock_guard<std::recursive_mutex> lock(mutex_);
-		if (samples_.empty())
+		if (samples_.empty()) {
+			normalizeGain_ = 1.f;
 			return;
+		}
 		float peak = 0.f;
 		for (size_t i = 0; i < samples_.size(); i++)
 			peak = std::max(peak, std::fabs(samples_[i]));
-		if (peak < 1e-6f)
+		if (peak < 1e-6f) {
+			normalizeGain_ = 1.f;
 			return;
+		}
 		float gain = 1.f / peak;
 		if (std::fabs(gain - 1.f) < 1e-4f)
-			return;
-		for (size_t i = 0; i < samples_.size(); i++)
-			samples_[i] = clampF(samples_[i] * gain, -1.f, 1.f);
-		stretchNeedsReset_ = true;
+			gain = 1.f;
+		normalizeGain_ = gain;
 	}
 
 	// Called from SampleGateWidget::step(), never from process(). Returns true
@@ -1301,6 +1309,11 @@ struct SampleGate : Module {
 			if (samples_.empty())
 				return false;
 			audio = samples_;
+			float gain = normalizeGain_;
+			if (gain != 1.f) {
+				for (size_t i = 0; i < audio.size(); i++)
+					audio[i] *= gain;
+			}
 			sampleRate = wavSampleRate_;
 			generation = recordingGeneration_;
 		}
@@ -1376,6 +1389,11 @@ struct SampleGate : Module {
 				return;
 			}
 			audio = samples_;
+			float gain = normalizeGain_;
+			if (gain != 1.f) {
+				for (size_t i = 0; i < audio.size(); i++)
+					audio[i] *= gain;
+			}
 			sampleRate = wavSampleRate_;
 			sensitivity = sliceSensitivity_;
 			generation = recordingGeneration_;
@@ -1745,6 +1763,8 @@ struct SampleGate : Module {
 				recordSkipEdge_ = false;
 				if (normalizeAudio_)
 					normalizeSample();
+				else
+					normalizeGain_ = 1.f;
 				if (stretchMode_ == SGStretcher::SLICE)
 					requestSliceAnalysis(true, true);
 			}
@@ -1779,6 +1799,7 @@ struct SampleGate : Module {
 		sliceLastIndex_ = -1;
 		samples_.clear();
 		sampleFrames_ = 0.f;
+		normalizeGain_ = 1.f;
 		wavSampleRate_ = 48000.f;
 		sampleName_.clear();
 		samplePath_.clear();
@@ -2556,6 +2577,13 @@ struct SampleGate : Module {
 					}
 				}
 			}
+			// Normalize is non-destructive: scale the playback signal (and
+			// therefore the converter's analysis) while leaving samples_
+			// untouched, so unchecking restores the original audio level.
+			if (normalizeGain_ != 1.f) {
+				outL *= normalizeGain_;
+				outR *= normalizeGain_;
+			}
 		} else if (playing_) {
 			// The sample disappeared while PLAY/LOOP was on.
 			playing_ = false;
@@ -3255,6 +3283,10 @@ struct SampleGate : Module {
 			recording_ = false;
 			resetPitchTracking();
 			resetConverter();
+			if (normalizeAudio_)
+				normalizeSample();
+			else
+				normalizeGain_ = 1.f;
 		}
 		// loadWav() resets slice state, so restore the manual-edit flag here,
 		// after the sample and its markers have been loaded.
@@ -3856,9 +3888,15 @@ struct SampleGateNormalizeArea : widget::OpaqueWidget {
 			if (module_) {
 				std::lock_guard<std::recursive_mutex> lock(module_->mutex_);
 				module_->normalizeAudio_ = !module_->normalizeAudio_;
-				// Enabling the option also normalizes the loaded sample.
-				if (module_->normalizeAudio_)
-					module_->normalizeSample();
+				// Enabling the option normalizes the loaded sample; disabling
+				// it restores the untouched source audio. During REC the gain
+				// is applied once the full recording is available.
+				if (module_->normalizeAudio_) {
+					if (!module_->recording_)
+						module_->normalizeSample();
+				} else {
+					module_->normalizeGain_ = 1.f;
+				}
 			}
 			e.consume(this);
 			return;
@@ -4344,6 +4382,7 @@ struct SampleGateWidget : ModuleWidget {
 		bool reverseOn = false;
 		bool sliceMode = false, slicePending = false;
 		float fadeInMs = 0.f, fadeOutMs = 0.f;
+		float normalizeGain = 1.f;
 		double fadePassSec = 0.0;
 		std::vector<float> slices;
 		int sliceHover = -1, sliceDrag = -1;
@@ -4380,6 +4419,7 @@ struct SampleGateWidget : ModuleWidget {
 			clockConnected = m->inputs[SampleGate::CLOCK_INPUT].isConnected();
 			clockActive = m->clockActive_;
 			normalizeOn = m->normalizeAudio_;
+			normalizeGain = m->normalizeGain_;
 			reverseOn = m->paramOn(SampleGate::REVERSE_PARAM);
 			fadeInMs = m->fadeInMs_;
 			fadeOutMs = m->fadeOutMs_;
@@ -4425,7 +4465,7 @@ struct SampleGateWidget : ModuleWidget {
 						int si = idx * 2;
 						if (si + 1 >= nSamples)
 							break;
-						float v = 0.5f * (m->samples_[si] + m->samples_[si + 1]);
+						float v = 0.5f * (m->samples_[si] + m->samples_[si + 1]) * normalizeGain;
 						v = clamp(v, -1.f, 1.f);
 						if (v < mn) mn = v;
 						if (v > mx) mx = v;
