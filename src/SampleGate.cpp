@@ -1488,9 +1488,10 @@ struct SampleGate : Module {
 		// A new range starts at its beginning; dragging an edge while playing
 		// only restarts if the current position has fallen outside the slice.
 		double begin = reverse_ ? (double)(e - 1) : (double)s;
-		if (!playing_ || restart || pos_ < (double)s || pos_ >= (double)e)
+		bool forcedStart = !playing_ || restart || pos_ < (double)s || pos_ >= (double)e;
+		if (forcedStart)
 			pos_ = begin;
-		if (rangeChanged)
+		if (rangeChanged || forcedStart)
 			stretchNeedsReset_ = true;
 		resetTemplateNoteStates();
 	}
@@ -2262,6 +2263,12 @@ struct SampleGate : Module {
 		if (inputs[RESET_INPUT].isConnected() && resetTrig_.process(rescale(inputs[RESET_INPUT].getVoltage(), 0.1f, 1.f, 0.f, 1.f))) {
 			int e = endFrameClamped();
 			pos_ = reverse_ ? (double)(e - 1) : (double)startFrame();
+			syncRate_ = clockSyncRatio();
+			// WSOLA and the phase vocoder keep their own timeline. Without
+			// this, pos_ is overwritten by the stretcher's old position on the
+			// next render and RESET appears to do nothing (or worse, restarts
+			// only the CV template while the audio continues mid-loop).
+			stretchNeedsReset_ = true;
 			clockBarPulse_ = 0;
 			// RESET is also the sequencer's time-1 input: return the template
 			// to its first event so Groove realigns with the clock instead of
